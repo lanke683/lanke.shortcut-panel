@@ -1,0 +1,53 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LingCore/WinShun-plugins/main/schema/plugin.schema.json",
+  "manifest": 1,
+  "id": "lanke.shortcut-panel",
+  "name": {"zh": "捷径面板", "en": "捷径面板"},
+  "version": "1.0.0",
+  "description": "图标磁贴启动器：单击直接打开程序/文件夹/网址或系统文件；右键运行命令 / 执行脚本 / 添加网址搜索 / 添加收藏夹，文件直接拖入，支持贴边隐藏。随 Win顺 启动。",
+  "license": "MIT",
+  "author": "lanke683",
+  "runtime": {
+    "mode": "resident",
+    "start": "eager",
+    "program": "python",
+    "script": "main.py"
+  },
+  "permissions": ["ui", "processes", "winshun:open", "clipboard:read", "clipboard:write", "files:write"],
+  "settingsWindow": true,
+  "settings": [
+    {
+      "key": "alwaysOnTop",
+      "type": "bool",
+      "title": {"zh": "面板置顶", "en": "Keep panel on top"},
+      "hint": {"zh": "打开面板时请求置顶（宿主允许时生效）", "en": "Request topmost when opening the panel"},
+      "default": false
+    },
+    {
+      "key": "autoOpen",
+      "type": "bool",
+      "title": {"zh": "随 Win顺 启动自动打开", "en": "Open panel on WinShun start"},
+      "hint": {"zh": "关闭后需搜索「捷径」手动打开", "en": "If off, search '捷径' to open manually"},
+      "default": true
+    },
+    {
+      "key": "dockEdge",
+      "type": "choice",
+      "title": {"zh": "贴边隐藏", "en": "Dock & auto-hide"},
+      "hint": {"zh": "开启时把面板拖到上下左右任意边缘松手即吸附隐藏，鼠标靠近边缘滑出；关闭则始终自由浮动", "en": "Drop near any screen edge to dock & hide; hover the edge to slide out"},
+      "default": "auto",
+      "options": [
+        {"value": "auto", "title": {"zh": "开启（拖到哪边贴哪边）", "en": "On (dock to any edge)"}},
+        {"value": "off", "title": {"zh": "关闭（自由浮动）", "en": "Off (always floating)"}}
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "id": "main",
+      "keyword": "捷径",
+      "title": {"zh": "捷径面板", "en": "Shortcut Panel"},
+      "hint": {"zh": "回车打开捷径面板（面板平时随 Win顺 自动就绪）", "en": "Enter to open the panel (it auto-opens with WinShun)"}
+    }
+  ]
+}
