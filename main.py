@@ -380,7 +380,11 @@ _ICON_BUILTIN_BASE = list(ICON_PRESETS)
 
 # 用户自定义图标库：在图标选择器里用「选择图片」选过的本地图片，会复制一份到这里，
 # 重启后仍出现在图标选择器中。扫描目录生成 presets，和品牌/系统图标同一套机制。
-_USER_ICON_DIR = os.path.join(PLUGIN_DIR, "user_icons")
+#
+# 【重要】必须放 data 目录，不能放插件目录：往插件目录复制图片会触发 Win顺
+# 开发者模式监控 → 杀插件进程重启 → 图标选择器被连同进程一起杀掉而"自动关闭"。
+# 与删除清单同理，写 data 目录从不触发重载。
+_USER_ICON_DIR = os.path.join(winshun.data_dir(), "user_icons")
 _USER_ICON_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico")
 
 # 图标删除清单：整个图标库（内置 emoji/品牌/系统 + 用户本地图）都能在图标选择器里删。
