@@ -1,0 +1,9 @@
+# 运行时诊断日志（含本机窗口信息，不上传）
+picker_debug.log
+
+# 用户自己添加的本地图标（个人数据，不上传）
+user_icons/
+
+# Python 编译缓存
+__pycache__/
+*.pyc
