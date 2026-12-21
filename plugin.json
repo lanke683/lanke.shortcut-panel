@@ -3,7 +3,7 @@
   "manifest": 1,
   "id": "lanke.shortcut-panel",
   "name": {"zh": "捷径面板", "en": "捷径面板"},
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "图标磁贴启动器：单击直接打开程序/文件夹/网址或系统文件；右键运行命令 / 执行脚本 / 添加网址搜索 / 添加收藏夹，文件直接拖入，支持贴边隐藏。随 Win顺 启动。",
   "license": "MIT",
   "author": "lanke683",
@@ -13,7 +13,7 @@
     "program": "python",
     "script": "main.py"
   },
-  "permissions": ["ui", "processes", "winshun:open", "clipboard:read", "clipboard:write", "files:write"],
+  "permissions": ["ui", "processes", "winshun:open", "clipboard:write", "files:write"],
   "settingsWindow": true,
   "settings": [
     {

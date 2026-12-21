@@ -195,20 +195,6 @@ class MSG(ctypes.Structure):
                 ("time", wintypes.DWORD), ("pt", wintypes.POINT)]
 
 
-class MEASUREITEMSTRUCT(ctypes.Structure):
-    _fields_ = [("CtlType", wintypes.UINT), ("CtlID", wintypes.UINT),
-                ("itemID", wintypes.UINT), ("itemWidth", wintypes.UINT),
-                ("itemHeight", wintypes.UINT), ("itemData", ctypes.c_size_t)]
-
-
-class DRAWITEMSTRUCT(ctypes.Structure):
-    _fields_ = [("CtlType", wintypes.UINT), ("CtlID", wintypes.UINT),
-                ("itemID", wintypes.UINT), ("itemAction", wintypes.UINT),
-                ("itemState", wintypes.UINT), ("hwndItem", wintypes.HWND),
-                ("hDC", wintypes.HDC), ("rcItem", wintypes.RECT),
-                ("itemData", ctypes.c_size_t)]
-
-
 # ---- native file / folder dialog structs ----
 class OPENFILENAMEW(ctypes.Structure):
     _fields_ = [("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND),
@@ -223,13 +209,6 @@ class OPENFILENAMEW(ctypes.Structure):
                 ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wintypes.LPCWSTR),
                 ("pvReserved", ctypes.c_void_p), ("dwReserved", wintypes.DWORD),
                 ("FlagsEx", wintypes.DWORD)]
-
-
-class BROWSEINFOW(ctypes.Structure):
-    _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
-                ("pszDisplayName", wintypes.LPWSTR), ("lpszTitle", wintypes.LPCWSTR),
-                ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
-                ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int)]
 
 
 class SHFILEINFOW(ctypes.Structure):

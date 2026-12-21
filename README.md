@@ -45,7 +45,6 @@
 | `winshun:open`    | 用浏览器打开网址     |
 | `ui`              | 显示设置窗口       |
 | `clipboard:write` | 复制文本磁贴内容     |
-| `clipboard:read`  | 早期遗留，未使用     |
 
 不注册全局快捷键，搜索 `shortcut-panel` 只是手动入口。
 
@@ -53,5 +52,5 @@
 
 - 源码：<https://github.com/lanke683/lanke.shortcut-panel>
 - 许可证：MIT，作者：lanke683
-- 版本：`1.0.3`（对应标签 `v1.0.3`）
+- 版本：`1.0.4`（对应标签 `v1.0.4`）
 - 纯 Python，零第三方依赖，无需编译；推送 `v<version>` 标签后由 GitHub Actions 自动打包为 `.wsplugin`。

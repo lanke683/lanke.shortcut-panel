@@ -101,11 +101,6 @@ def codepoint(kind):
     return codes().get(kind, codes()["app"])
 
 
-def rgb(r, g_, b):
-    """把 (r,g,b) 0-255 三元组转 COLORREF（注意低位是 R）。"""
-    return (b << 16) | (g_ << 8) | r
-
-
 class IconRenderer:
     """按 OS 自动选择字体与码点表，用 GDI 绘制符号图标。"""
 

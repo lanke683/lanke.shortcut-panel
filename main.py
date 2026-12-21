@@ -185,11 +185,6 @@ def find_item(data, iid):
 
 # ---------------- 添加功能公共方法 ----------------
 
-def owner_hwnd():
-    """原生文件对话框的父窗口句柄（自绘启动器）。"""
-    return getattr(LAUNCHER, "hwnd", None) if LAUNCHER is not None else None
-
-
 def append_items(plugin, fields_list, do_refresh=True):
     """把一个或多个条目加到当前分类，并刷新启动器。"""
     data = load_data(plugin)
@@ -200,21 +195,6 @@ def append_items(plugin, fields_list, do_refresh=True):
     save_data(plugin, data)
     if do_refresh:
         reload_ui(plugin)
-
-
-def clipboard_text(plugin):
-    try:
-        r = plugin.tool("clipboard_get")
-        if isinstance(r, str):
-            return r
-        if isinstance(r, dict):
-            for key in ("text", "content", "value", "data", "plain"):
-                v = r.get(key)
-                if isinstance(v, str):
-                    return v
-    except Exception as e:
-        log("clipboard_get failed: %r" % (e,))
-    return ""
 
 
 def notice(plugin, text, tone="info"):

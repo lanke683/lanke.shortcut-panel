@@ -77,10 +77,6 @@ class STGMEDIUM(ctypes.Structure):
                 ("pUnkForRelease", ctypes.c_void_p)]
 
 
-class POINTL(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
 kernel32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
                                   wintypes.DWORD, wintypes.DWORD]
 kernel32.VirtualAlloc.restype = ctypes.c_void_p
