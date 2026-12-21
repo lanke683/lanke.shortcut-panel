@@ -63,11 +63,19 @@ WS_OVERLAPPEDWINDOW = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
 
 def _proc(hwnd, msg, wparam, lparam):
     st = _STATE
+    # 全局销毁监听：无论哪条路径关窗，WM_CLOSE/WM_DESTROY/WM_NCDESTROY 都会到这里。
+    # 记录在案，才能抓到那些不经过 _confirm/_cancel 的关窗来源（反复查不出就靠它）。
+    if st is not None and st.hwnd == hwnd and msg in (
+            L.WM_CLOSE, L.WM_DESTROY, 0x0082):   # 0x0082 = WM_NCDESTROY
+        _dbg("WINDOW msg=0x%04X lock=%s done=%s msg_ctx=%s toplevel=%s" %
+             (msg, st.close_lock, st._done, st.cur_msg, st._top_window()))
     try:
         if st is not None:
             return st.wndproc(hwnd, msg, wparam, lparam)
     except Exception:
         # ctypes 回调里抛出的异常会触发 0xC000041D 直接崩掉进程，这里一律吞掉
+        import traceback
+        _dbg("WNDPROC EXCEPTION msg=0x%04X\n%s" % (msg, traceback.format_exc()))
         pass
     return u.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -109,6 +117,23 @@ def _dbg(msg):
             f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
     except Exception:
         pass
+
+
+# 版本标记：每次打开选择器写一行，用来确认运行的是不是最新代码。
+# 改了 .py 后必须完全退出并重启 Win顺才会重新加载模块——否则改了不生效。
+_PICKER_VERSION = "v4-logical-delete-20261221"
+_dbg("=== icon_grid loaded %s ===" % _PICKER_VERSION)
+
+# 删除操作锁总开关。
+# 历史：删除图标后会误关选择器，曾以为是被"余波消息"关掉，于是加了一整套
+# close_lock 操作锁（上锁后要求干净点击才解锁、吞掉双击/回车/取消等）。
+# 真正原因已查明：删除图标时删掉了插件目录里的物理 PNG 并写了 deleted_icons.json，
+# Win顺 的开发者模式监控到插件目录变化，直接杀掉插件进程并重启——选择器是插件
+# 进程里的窗口，进程一死窗口自然消失，根本没走任何关窗消息，锁当然拦不住。
+# 修复放在 main.py：改成逻辑删除（清单写入 data 目录、不删插件目录文件），
+# 宿主不再重载，选择器就不会关。因此这里把整套锁机制关掉，让删除后一切操作
+# 恢复正常。保留代码结构、只把开关置 False，避免逐处删改引入新风险。
+_DELETE_LOCK_ENABLED = False
 
 
 # ---- 深色主题配色（与 Win顺 面板/表单同源：见 launcher_win.py 的 C_*）----
@@ -173,28 +198,27 @@ class _Picker:
         # 模态循环、没有消息回灌，选择器不会被误关。
         # self.confirm = None 或 {'kind':'delete'|'failed','val':...,'title':...}
         self.confirm = None
-        # 删除确认后上「操作锁」：确认框关闭/删除完成的那一刻，正是触发这次点击的
-        # 鼠标 up 还在 wndproc 里处理、以及可能跟着的双击第二下/回车连发到达的时刻。
-        # 用时间窗口（0.5s）挡是不可靠的：窗口缩放后按钮位置变、或用户按得慢一点，
-        # 余波就会越过窗口落到 footer「选择」/图标格把选择器关掉。改为「操作锁」：
-        # 删除结束后上一把锁，要求先有一次「干净的鼠标 down」（按在确认框已消失后的
-        # 任意位置）才开锁；锁着的期间，一切关闭动作（回车/双击/点 footer）一律吞掉。
-        # 这样不依赖具体耗时，杜绝余波误关。
+        # 删除确认后上「操作锁」。这是根治「删除后选择器莫名关闭」的核心：
+        # 关窗可能从多条路径发生（footer 的「选择/取消」、双击图标格、回车、ESC、
+        # WM_CLOSE，甚至消息循环层的 WM_QUIT），只堵 wndproc 的某几个分支永远堵不全。
+        # 因此采用两层：
+        #   1) 消息循环层的终极守卫：只要本锁为 True，任何 done=True 都被撤销，
+        #      任何 WM_QUIT 都被吞掉——这是之前完全缺失的一层，也是反复改不好的根因。
+        #   2) 这里记录解锁手势：删除结束后，必须有一次「干净的 down+up 落在同一位置」
+        #      才解锁；这次手势本身不产生任何按钮动作。
+        # 不依赖任何时间窗口（时间窗会随点击快慢/布局变化而失效）。
         self.close_lock = False
-        # 锁定期间的「待解锁点击」：只有 down+up 都落在同一个图标格才算一次有效解锁，
-        # 且这次 up 不产生任何按钮动作（避免解锁手势本身触发确认/取消）。
-        self.pending_unlock_cell = None
-        # 刚解锁的格子 + 解锁时刻：双击序列的 DBLCLK 紧跟在解锁的 up 之后，
-        # 若命中这一格就再吞一次，避免「解锁手势的第二下」触发确认关窗。
-        self.just_unlocked_cell = None
-        self.just_unlocked_at = 0.0
+        self.pending_down = None       # 锁定期间记录的按下位置 _hit 结果
+        # 解锁后紧跟的双击第二下：删完一次后用户常常还按着鼠标，紧接的 DBLCLK 会
+        # 落到图标格触发确认关窗。用这个标志吞掉「解锁后紧邻的那一次双击」。
+        self.swallow_next_dblclk = False
         # 当前消息签名，供诊断日志记录是哪条消息把 done 置 True
         self.cur_msg = ""
         self.drag_thumb = False
         self.drag_start_scroll = 0
         self.drag_start_y = 0
         self.result = None
-        self.done = False
+        self._done = False
         self.rows = 0
         self.cell_w = 0
         self.max_scroll = 0
@@ -203,6 +227,26 @@ class _Picker:
         self.font_emoji = None
         self.pump = None
         self._layout()
+
+    # ---------- 关窗总闸 ----------
+    @property
+    def done(self):
+        return self._done
+
+    @done.setter
+    def done(self, value):
+        # 唯一允许关窗的入口，统一在这里把关。任何路径想关（_confirm/_cancel/
+        # 双击/回车/ESC/WM_CLOSE/甚至别处直接赋值），都逃不过这个 setter。
+        if value and not self._done:
+            if self.close_lock:
+                # 删除操作锁未解除：拒绝关闭，并记录是谁想关（诊断用）
+                import traceback
+                _dbg("DENY done=True while delete-locked msg=%s\n%s" %
+                     (self.cur_msg, "".join(traceback.format_stack(limit=5))))
+                return
+            _dbg("ACCEPT done=True msg=%s toplevel=%s" %
+                 (self.cur_msg, self._top_window()))
+        self._done = bool(value)
 
     # ---------- 布局 ----------
     def _layout(self):
@@ -687,6 +731,19 @@ class _Picker:
         self.confirm = {"kind": "delete", "val": val, "title": title or "该图标"}
         u.InvalidateRect(self.hwnd, None, False)
 
+    def _arm_lock(self, why):
+        """上删除操作锁：清空一切按压/悬停残留，进入「必须干净点击才解锁」状态。
+        总开关关闭时（真凶已由 main.py 的逻辑删除修复）不再上锁，选择器保持正常响应。"""
+        if not _DELETE_LOCK_ENABLED:
+            return
+        self.close_lock = True
+        self.pending_down = None
+        self.swallow_next_dblclk = False
+        self.pressed = None
+        self.hover = None
+        _dbg("LOCK ON (%s) msg=%s toplevel=%s" %
+             (why, self.cur_msg, self._top_window()))
+
     def _confirm_action(self, yes):
         """确认框按钮回调：yes=确定删除；no=取消。删除失败就地显示失败确认框。"""
         c = self.confirm
@@ -695,9 +752,7 @@ class _Picker:
         if not yes or c.get("kind") != "delete":
             # 取消 / 失败框的「确定」：一律关闭确认框
             self.confirm = None
-            self.close_lock = True   # 上锁：吞掉关闭确认框那一下的重复输入/余波
-            _dbg("confirm closed (cancel/failed-ok) msg=%s toplevel=%s" %
-                 (self.cur_msg, self._top_window()))
+            self._arm_lock("cancel/failed-ok")   # 上锁：吞掉关闭确认框那一下的重复输入/余波
             u.InvalidateRect(self.hwnd, None, False)
             return
         val = c.get("val")
@@ -717,10 +772,8 @@ class _Picker:
         self.filtered = [e for e in self.filtered if e[0] != val]
         if self.selected == val:
             self.selected = None
-        # 上锁：后续必须有一次干净的鼠标 down 才解锁；期间所有关闭动作都被吞。
-        self.close_lock = True
-        _dbg("delete OK val=%r, lock ON, msg=%s toplevel=%s" %
-             (val, self.cur_msg, self._top_window()))
+        # 上锁：后续必须有一次干净的 down+up 才解锁；期间所有关闭动作都被吞。
+        self._arm_lock("delete OK val=%r" % (val,))
         self._apply_filter()
 
     def wndproc(self, hwnd, msg, wparam, lparam):
@@ -764,11 +817,10 @@ class _Picker:
             y = (lparam >> 16) & 0xFFFF
             h = self._hit(x, y)
             if self.close_lock:
-                # 锁定期间：不执行任何按钮动作，只记录「这次 down 落在哪个图标格」作为
-                # 待解锁候选。只有随后 up 仍落在同一格，才认定为用户主动点图标格而解锁。
-                # footer「选择」「取消」「删除」、搜索区等一律不参与解锁。
-                self.pending_unlock_cell = h[1] if (h and h[0] == "cell") else None
-                _dbg("locked DOWN hit=%s pending_cell=%s" % (h, self.pending_unlock_cell))
+                # 锁定期间：不执行任何按钮动作，只记下这次 down 的落点作为「待解锁手势」。
+                # 必须是「down 和随后的 up 落在同一处」才算一次干净点击并解锁——这样
+                # 删除那一下的余波（孤立的 up / 双击第二下）无法凑成配对，不会误解锁。
+                self.pending_down = h
                 return 0
             self.pressed = h
             if not h:
@@ -793,27 +845,19 @@ class _Picker:
             return 0
         if msg == L.WM_LBUTTONUP:
             # 操作锁生效期间：吞掉一切 up。删除成功后，触发删除的那次点击的 up
-            # 可能还在派发余波，用户的双击第二下、松手抖动都会再次产生 up——这些
-            # 一旦落到 footer「选择」就直接关窗。
-            # 唯一例外：down 和本次 up 都落在同一个图标格 → 认定用户主动点图标，解锁，
-            # 但这次 up 仍吞掉（只解锁、不选中、不确认），杜绝解锁手势本身误关。
+            # 可能还在派发余波，松手抖动/双击第二下都会再次产生 up——这些一旦落到
+            # footer「选择」就直接关窗。
+            # 唯一解锁条件：之前有一次锁定态下的 down，且本次 up 落在同一处（配成一次
+            # 干净点击）。这次 up 仍吞掉——只解锁，不选中、不确认、不触发任何按钮。
             if self.close_lock:
                 x = lparam & 0xFFFF
                 y = (lparam >> 16) & 0xFFFF
                 h2 = self._hit(x, y)
-                if self.pending_unlock_cell is not None and h2 and h2[0] == "cell" \
-                        and h2[1] == self.pending_unlock_cell:
+                if self.pending_down is not None and h2 == self.pending_down:
                     self.close_lock = False
-                    self.just_unlocked_cell = h2[1]
-                    self.just_unlocked_at = time.time()
-                    # 顺手选中该图标（选中不关窗，安全）：删完一个后点另一个图标，
-                    # 既解锁又能直接删/选它，不用多点一次。
-                    self.selected = self.filtered[h2[1]][0]
-                    _dbg("UNLOCK via cell click idx=%s selected=%r (up swallowed)" %
-                         (h2[1], self.selected))
-                else:
-                    _dbg("SWALLOW up (locked) hit=%s" % h2)
-                self.pending_unlock_cell = None
+                    self.swallow_next_dblclk = True
+                    _dbg("UNLOCK via clean click hit=%s (up swallowed)" % (h2,))
+                self.pending_down = None
                 self.pressed = None
                 return 0
             x = lparam & 0xFFFF
@@ -852,20 +896,16 @@ class _Picker:
             return 0
         if msg == L.WM_LBUTTONDBLCLK:
             if self.close_lock:
-                _dbg("SWALLOW dblclk (locked) msg=%s" % self.cur_msg)
                 return 0   # 删除确认余波：双击第二下不落到图标格触发确认
+            if self.swallow_next_dblclk:
+                # 解锁手势那一下常是双击的第一下，紧跟的 DBLCLK 是同一串点击的余波；
+                # 吞掉它，避免「解锁点击」被系统当成双击而误确认关窗。只吞这一次。
+                self.swallow_next_dblclk = False
+                _dbg("SWALLOW dblclk (right after unlock)")
+                return 0
             x = lparam & 0xFFFF
             y = (lparam >> 16) & 0xFFFF
             h = self._hit(x, y)
-            # 刚解锁的那一次双击：up 解锁后紧跟的 DBLCLK 命中同一格，吞掉，
-            # 避免「点图标解锁」被系统当成双击而误确认。0.6 秒后解除该保护。
-            if self.just_unlocked_cell is not None and h and h[0] == "cell" \
-                    and h[1] == self.just_unlocked_cell \
-                    and time.time() - self.just_unlocked_at < 0.6:
-                _dbg("SWALLOW dblclk (just-unlocked cell) msg=%s" % self.cur_msg)
-                self.just_unlocked_cell = None
-                return 0
-            self.just_unlocked_cell = None
             if h and h[0] == "cell":
                 self.selected = self.filtered[h[1]][0]
                 self._confirm()
@@ -1082,9 +1122,22 @@ def _pick_icon(entries, current="", alpha=92, local_saver=None, deleter=None):
         while not p.done:
             if u.PeekMessageW(ctypes.byref(msg), None, 0, 0, L.PM_REMOVE):
                 if msg.message == L.WM_QUIT:
+                    # 终极守卫①：删除操作锁未解除时，WM_QUIT 也不许结束模态循环。
+                    # 这是之前完全缺失的一层：关窗若从这条路径发生，wndproc 里补多少个
+                    # close_lock 分支都拦不到，正是「反复改、反复自动关」的根因。
+                    if p.close_lock:
+                        _dbg("SWALLOW WM_QUIT at loop level (delete lock on)")
+                        continue
                     break
                 u.TranslateMessage(ctypes.byref(msg))
                 u.DispatchMessageW(ctypes.byref(msg))
+                # 终极守卫②：任何路径（_confirm/_cancel/双击/回车/甚至直接置 done）
+                # 只要在删除锁未解除时把 done 置 True，一律撤销并清空结果。
+                # 这样无论关窗消息从哪里来，删除后的余波期都不可能关掉选择器。
+                if p.done and p.close_lock:
+                    _dbg("REVOKE done at loop level (delete lock on) msg=%s" % p.cur_msg)
+                    p.done = False
+                    p.result = None
             else:
                 time.sleep(0.004)
     finally:

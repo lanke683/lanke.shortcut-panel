@@ -384,11 +384,19 @@ _USER_ICON_DIR = os.path.join(PLUGIN_DIR, "user_icons")
 _USER_ICON_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico")
 
 # 图标删除清单：整个图标库（内置 emoji/品牌/系统 + 用户本地图）都能在图标选择器里删。
-# 内置图标（brand_icons/、system_icons/）删除时连插件自带的物理 PNG 一起删掉；
-# 用户本地图标（user_icons/）只记清单、不删文件——那是用户自己的图片；
-# emoji（ic:）没有物理文件，只记清单。清单放插件目录（和 user_icons 同级），
-# 模块加载时无需 plugin 实例即可读取；用相对路径做标识，插件移动位置后依然有效。
-_DELETED_ICONS_FILE = os.path.join(PLUGIN_DIR, "deleted_icons.json")
+#
+# 【重要】清单必须放 data 目录，绝不能放插件目录、也绝不能删插件目录里的物理文件：
+# Win顺 开发者模式会监控插件目录，一旦目录内文件被新增/修改/删除，立刻杀掉插件
+# 进程并重启。删除图标时若写插件目录的 deleted_icons.json 或删 brand_icons/*.png，
+# 宿主就会重载插件，而图标选择器是插件进程里的窗口——进程被杀，窗口瞬间消失，
+# 表现为"点删除后选择器自动关闭"，且抓不到任何关窗消息（进程直接没了）。
+# 改为纯逻辑删除：只在 data 目录记清单，图标从库里过滤掉、不再可选，物理文件
+# 原样保留（用户看不见也用不上，不影响任何功能）。宿主不重载，选择器就不会关。
+#
+# data 目录通过 winshun.data_dir() 获取（环境变量 WS_DATA_DIR），模块加载时即可调用，
+# 与 style.json / window.json 同一位置，写这里从不触发重载。用相对路径做标识，
+# 插件移动位置后依然有效。
+_DELETED_ICONS_FILE = os.path.join(winshun.data_dir(), "deleted_icons.json")
 
 
 def _icon_key(value):
@@ -436,9 +444,11 @@ def _save_deleted_icons(keys):
 def delete_icon(value):
     """从图标库删除一个图标（value 为 ICON_PRESETS 里的值）。返回是否成功。
 
-    内置图标（brand_icons/、system_icons/）：记清单 + 删掉插件自带的物理 PNG；
-    用户本地图标（user_icons/）：只记清单，保留用户自己的物理文件；
-    emoji（ic:）：只记清单，无物理文件。已引用它的磁贴照常显示。
+    纯逻辑删除：只在 data 目录的删除清单里记一笔，图标随即从图标库过滤掉、
+    不再出现在选择器里。所有图标（内置品牌/系统、用户本地图、emoji）一视同仁，
+    一律不动物理文件——删插件目录里的文件会触发 Win顺 开发者模式重载插件，
+    导致图标选择器被连同进程一起杀掉而"自动关闭"。物理文件原样保留，用户
+    看不见也用不上，不影响任何功能。已引用该图标的磁贴照常显示。
     """
     key = _icon_key(value)
     if not key:
@@ -447,18 +457,6 @@ def delete_icon(value):
     deleted.add(key)
     if not _save_deleted_icons(deleted):
         return False
-    # 内置资源才删物理文件；用户自己添加的本地图标（user_icons/）保留文件。
-    v = str(value or "").strip()
-    if v.startswith("img:"):
-        p = os.path.abspath(v[4:].strip())
-        parent = os.path.normcase(os.path.dirname(p))
-        builtin_dirs = {os.path.normcase(_BRAND_DIR), os.path.normcase(_SYSTEM_DIR)}
-        if parent in builtin_dirs:
-            try:
-                if os.path.isfile(p):
-                    os.remove(p)
-            except Exception as e:
-                log("delete builtin icon file failed: %r" % (e,))
     refresh_icon_presets()
     return True
 

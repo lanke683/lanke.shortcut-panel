@@ -892,6 +892,59 @@ _IID_ISHELL_LINKW = _mk_guid(0x000214F9, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46)
 _IID_IPERSIST_FILE = _mk_guid(0x0000010B, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46)
 _LNK_CACHE = {}  # lnk 规范路径 -> 目标路径（None 表示失败，不重复尝试）
 
+# ---- 高清系统图标：SHGetImageList(SHIL_JUMBO) 取 256x256 HICON ----
+# 系统默认 SHGFI_LARGEICON 只给 32x32，放大到磁贴(55+ / 高DPI)必然锯齿。
+# Jumbo 图标列表给 256x256，缩小绘制才清晰。已用独立脚本验证本机能稳定取到 256x256。
+SHIL_JUMBO = 4
+SHGFI_SYSICONINDEX = 0x000004000
+ILD_TRANSPARENT = 0x00000001
+_IID_IImageList = _mk_guid(0x46EB5926, 0x582E, 0x4017,
+                           0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50)
+# IImageList vtable 布局：0-2 = IUnknown, 10 = GetIcon(int, uint, HICON*)
+_GetIconProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int,
+                                   ctypes.c_uint, ctypes.POINTER(wintypes.HICON))
+_JUMBO_LIST = None          # 进程内复用一个 IImageList 指针
+_JUMBO_LIST_TRIED = False
+
+
+def _jumbo_list():
+    """取 IImageList(Jumbo) 指针，进程内缓存；失败返回 None 后不再重试。"""
+    global _JUMBO_LIST, _JUMBO_LIST_TRIED
+    if _JUMBO_LIST_TRIED:
+        return _JUMBO_LIST
+    _JUMBO_LIST_TRIED = True
+    try:
+        try:
+            fn = shell32.SHGetImageList
+        except AttributeError:
+            fn = getattr(shell32, "#154")   # 部分系统只按序号导出
+        fn.argtypes = [ctypes.c_int, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+        fn.restype = ctypes.c_long
+        p = ctypes.c_void_p()
+        hr = fn(SHIL_JUMBO, ctypes.byref(_IID_IImageList), ctypes.byref(p))
+        if hr == 0 and p.value:
+            _JUMBO_LIST = p
+    except Exception:
+        _JUMBO_LIST = None
+    return _JUMBO_LIST
+
+
+def _hd_icon_from_index(iicon):
+    """按系统图标索引从 Jumbo 列表取 256x256 HICON；失败返回 None。"""
+    p = _jumbo_list()
+    if not p or iicon < 0:
+        return None
+    try:
+        vtbl = ctypes.cast(p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        geticon = _GetIconProto(vtbl[10])
+        hicon = wintypes.HICON()
+        hr = geticon(p, iicon, ILD_TRANSPARENT, ctypes.byref(hicon))
+        if hr == 0 and hicon.value:
+            return hicon.value
+    except Exception:
+        pass
+    return None
+
 
 def _com_vtable(ptr):
     # 返回 POINTER(c_void_p)（可下标的 vtable 数组指针），不能是 c_void_p 标量，
@@ -999,13 +1052,13 @@ def _shell_icon(path):
         return _ICON_CACHE[key]
     hicon = None
     try:
+        # 优先走高清：先取系统图标索引，再从 Jumbo 列表取 256x256，
+        # 磁贴/菜单按目标尺寸缩小绘制，避免小图放大的锯齿。
+        fi = SHFILEINFOW()
         if os.path.exists(path):
-            fi = SHFILEINFOW()
-            flags = SHGFI_ICON | SHGFI_LARGEICON
             shell32.SHGetFileInfoW(path, 0, ctypes.byref(fi),
-                                   ctypes.sizeof(fi), flags)
-            if fi.hIcon:
-                hicon = fi.hIcon
+                                   ctypes.sizeof(fi), SHGFI_SYSICONINDEX)
+            hicon = _hd_icon_from_index(fi.iIcon)
         elif path.startswith("::{") or path.lower().startswith("shell:"):
             # Shell 虚拟项（此电脑/回收站等）：解析成 PIDL 后取真实系统图标。
             # 这是纯 API 调用，在窗口线程正常执行，不涉及 COM 拖放回调。
@@ -1016,12 +1069,18 @@ def _shell_icon(path):
                                                 0, ctypes.byref(attr))
                 if hr == 0 and pidl.value:
                     fi = SHFILEINFOW()
-                    flags = SHGFI_ICON | SHGFI_LARGEICON | SHGFI_PIDL
+                    flags = SHGFI_SYSICONINDEX | SHGFI_PIDL
                     shell32.SHGetFileInfoW(ctypes.cast(pidl, wintypes.LPCWSTR), 0,
                                            ctypes.byref(fi), ctypes.sizeof(fi), flags)
-                    if fi.hIcon:
-                        hicon = fi.hIcon
+                    hicon = _hd_icon_from_index(fi.iIcon)
                     ole32.CoTaskMemFree(pidl)
+        # 高清路径失败时回退到旧的 32x32 取法，保证不丢图标
+        if not hicon:
+            fi2 = SHFILEINFOW()
+            if os.path.exists(path):
+                shell32.SHGetFileInfoW(path, 0, ctypes.byref(fi2),
+                                       ctypes.sizeof(fi2), SHGFI_ICON | SHGFI_LARGEICON)
+                hicon = fi2.hIcon
     except Exception:
         hicon = None
     _ICON_CACHE[key] = hicon
@@ -2522,10 +2581,12 @@ class Launcher:
                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
 
     def _dock_z_top(self):
-        """贴边唤出时临时置顶：全屏浏览器等置顶/活动窗口会盖住非置顶的面板，
-        表现为「鼠标移到边缘没反应」——其实触发了、只是被盖住。置顶后浮在最上层。"""
+        """贴边滑入时的层级：严格跟随置顶开关。
+        勾=TOPMOST（谁都盖不住），不勾=普通层（浏览器等可盖住）。
+        这里只做"按开关对齐"，不再无条件置顶，避免勾选与实际层级相反。"""
         if self.hwnd:
-            u.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            u.SetWindowPos(self.hwnd,
+                           HWND_TOPMOST if self.topmost else HWND_NOTOPMOST, 0, 0, 0, 0,
                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
     def _dock_z_restore(self):
@@ -2554,7 +2615,7 @@ class Launcher:
     def _slide_in(self):
         if not self.hwnd:
             return
-        # 先升到顶层再滑动：保证滑出过程与停驻状态都盖在全屏窗口之上
+        # 滑动前按置顶开关对齐层级：勾=顶层、不勾=普通层（可被浏览器盖住）
         self._dock_z_top()
         wl, wt, wr, wb = _work_area(self.hwnd)
         s_bottom = screen_bottom(self.hwnd)
@@ -3687,12 +3748,11 @@ class Launcher:
             self._invalidate()
             return 0
         if msg == APP_TOP:
-            # 取消置顶必须显式给 HWND_NOTOPMOST；只靠不设置是降不下来的。
+            # 置顶开关严格决定层级：勾=TOPMOST（谁都盖不住），不勾=普通层（浏览器等可盖住）。
             # 先落回普通层再按需升到顶层，避免 NOACTIVATE 下 z-order 切换不生效。
+            # 不再因贴边展开就强制置顶——那会让"没勾却浮在最上面"，与菜单勾选相反。
             u.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-            # 贴边展开态即使关掉常驻置顶也要保持临时置顶，否则会被全屏窗口盖住而看不见；
-            # 收起时 _dock_z_restore 会按新的 self.topmost 正确恢复。
-            if wparam or (self.mode == "docked" and self.shown):
+            if wparam:
                 u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
             self._invalidate()
             return 0
