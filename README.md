@@ -53,5 +53,5 @@
 
 - 源码：<https://github.com/lanke683/lanke.shortcut-panel>
 - 许可证：MIT，作者：lanke683
-- 版本：`1.0.2`（对应标签 `v1.0.2`）
+- 版本：`1.0.3`（对应标签 `v1.0.3`）
 - 纯 Python，零第三方依赖，无需编译；推送 `v<version>` 标签后由 GitHub Actions 自动打包为 `.wsplugin`。
