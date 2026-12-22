@@ -108,21 +108,28 @@ def _rgba(r, gg, b):
     return (b << 16) | (gg << 8) | r
 
 
-# ---- 诊断日志：记录选择器关闭的真实消息路径（排查「删除后误关」用）----
-_PICK_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "picker_debug.log")
+# ---- 诊断日志：默认关闭，仅在 WS_PICKER_DEBUG=1 时写入，且只写 data_dir ----
+# 正式版本不留调试日志，避免无限追加、记录其他应用窗口标题，也避免写插件目录触发宿主重载。
+_PICK_DEBUG = os.environ.get("WS_PICKER_DEBUG", "") == "1"
+_data_dir = os.environ.get("WS_DATA_DIR") or ""
+_PICK_LOG = os.path.join(_data_dir, "picker_debug.log") if _data_dir else ""
+_PICK_LOG_MAX = 256 * 1024  # 256 KB 上限
 
 def _dbg(msg):
+    if not _PICK_DEBUG or not _PICK_LOG:
+        return
     try:
+        if os.path.exists(_PICK_LOG) and os.path.getsize(_PICK_LOG) > _PICK_LOG_MAX:
+            # 超过上限就截断保留后半，避免无限增长
+            with open(_PICK_LOG, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-500:]
+            with open(_PICK_LOG, "w", encoding="utf-8") as f:
+                f.writelines(tail)
         with open(_PICK_LOG, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
     except Exception:
         pass
 
-
-# 版本标记：每次打开选择器写一行，用来确认运行的是不是最新代码。
-# 改了 .py 后必须完全退出并重启 Win顺才会重新加载模块——否则改了不生效。
-_PICKER_VERSION = "v4-logical-delete-20261221"
-_dbg("=== icon_grid loaded %s ===" % _PICKER_VERSION)
 
 # 删除操作锁总开关。
 # 历史：删除图标后会误关选择器，曾以为是被"余波消息"关掉，于是加了一整套
@@ -356,16 +363,12 @@ class _Picker:
         g.FillRect(mem, ctypes.byref(rc), g.CreateSolidBrush(color))
 
     def _top_window(self):
-        """诊断：返回当前前台窗口标题，判断关闭那一刻焦点/前台属于谁。"""
+        """诊断：只区分前台是不是选择器自己，不记录其他应用的窗口标题（隐私）。"""
         try:
             h = u.GetForegroundWindow()
             if not h:
                 return "none"
-            n = u.GetWindowTextLengthW(h)
-            buf = ctypes.create_unicode_buffer(n + 1)
-            u.GetWindowTextW(h, buf, n + 1)
-            same = "SELF" if h == self.hwnd else "other"
-            return "%s:%s" % (same, buf.value[:40])
+            return "SELF" if h == self.hwnd else "other"
         except Exception:
             return "?"
 

@@ -20,7 +20,6 @@ import locale
 import os
 import re
 import shutil
-import tempfile
 import threading
 import uuid
 from urllib.parse import quote
@@ -85,6 +84,29 @@ def data_path(plugin):
     return os.path.join(plugin.data_dir or winshun.data_dir(), DATA_FILE)
 
 
+def script_dir(plugin):
+    """脚本磁贴的临时脚本目录：放 data_dir，避免明文脚本残留在系统临时目录。"""
+    p = os.path.join(plugin.data_dir or winshun.data_dir(), "scripts")
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def cleanup_old_scripts(plugin, max_age_sec=86400):
+    """启动时清理超过一天的临时脚本，避免无限堆积。"""
+    import time as _time
+    d = script_dir(plugin)
+    now = _time.time()
+    for fn in os.listdir(d):
+        if not fn.startswith("shortcut_script_"):
+            continue
+        p = os.path.join(d, fn)
+        try:
+            if now - os.path.getmtime(p) > max_age_sec:
+                os.remove(p)
+        except Exception:
+            pass
+
+
 def default_data():
     # 第一个分类即「初始面板」主界面，不再以「常用」归类；其余分类才是收藏夹（弹层查看）
     return {
@@ -99,37 +121,55 @@ def default_data():
     }
 
 
+# 数据文件读写锁：serve 线程与启动器线程都可能读写 shortcuts.json，
+# 单次 I/O 加锁避免读到写一半的临时文件、两个写操作互相覆盖。
+_DATA_LOCK = threading.RLock()
+
+
 def load_data(plugin):
     path = data_path(plugin)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict) or not isinstance(data.get("categories"), list):
-            raise ValueError("bad shape")
-        if not data["categories"]:
-            raise ValueError("empty categories")
-        for c in data["categories"]:
-            c.setdefault("items", [])
-        return data
-    except FileNotFoundError:
-        data = default_data()
-        save_data(plugin, data)
-        return data
-    except Exception as e:
-        log("load_data failed: %r, using defaults" % (e,))
-        return default_data()
+    with _DATA_LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("categories"), list):
+                raise ValueError("bad shape")
+            if not data["categories"]:
+                raise ValueError("empty categories")
+            for c in data["categories"]:
+                c.setdefault("items", [])
+            return data
+        except FileNotFoundError:
+            data = default_data()
+            save_data(plugin, data)
+            return data
+        except Exception as e:
+            # 文件损坏：先改名留底，再用默认数据，避免下次保存把用户原文件覆盖掉
+            log("load_data failed: %r, using defaults" % (e,))
+            try:
+                if os.path.exists(path):
+                    import time as _t
+                    bad = "%s.bad-%s" % (path, _t.strftime("%Y%m%d-%H%M%S"))
+                    os.replace(path, bad)
+                    log("bad data file renamed to: %s" % os.path.basename(bad))
+            except Exception as e2:
+                log("rename bad data failed: %r" % (e2,))
+            return default_data()
 
 
 def save_data(plugin, data):
     path = data_path(plugin)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except Exception as e:
-        log("save_data failed: %r" % (e,))
+    with _DATA_LOCK:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+            return True
+        except Exception as e:
+            log("save_data failed: %r" % (e,))
+            return False
 
 
 def window_path(plugin):
@@ -656,7 +696,7 @@ def run_script_item(plugin, item):
     ext = _SCRIPT_EXTS.get(stype) or str(item.get("ext") or ".txt")
     if not ext.startswith("."):
         ext = "." + ext
-    path = os.path.join(tempfile.gettempdir(),
+    path = os.path.join(script_dir(plugin),
                         "shortcut_script_%s%s" % (uuid.uuid4().hex[:8], ext))
     try:
         with open(path, "w", encoding=_script_codec(item.get("encoding")),
@@ -666,14 +706,8 @@ def run_script_item(plugin, item):
         log("script write failed: %r" % (e,))
         return
 
-    def _cleanup(p=path):
-        try:
-            if os.path.exists(p):
-                os.remove(p)
-        except Exception:
-            pass
-    threading.Timer(120, _cleanup).start()
-
+    # 不再定时删除：长脚本可能运行超过 2 分钟，定时删会导致中途失败。
+    # 改由启动时 cleanup_old_scripts() 清理过期文件。
     qpath = _quote_win_arg(path)
     runner = str(item.get("runner") or "").strip()
     argtpl = str(item.get("argTemplate") or "%FILE%").strip() or "%FILE%"
@@ -1534,6 +1568,11 @@ import time as _time
 
 
 def on_initialized(plugin):
+    # 清理上次运行残留的临时脚本（超过一天），避免明文脚本堆积
+    try:
+        cleanup_old_scripts(plugin)
+    except Exception as e:
+        log("cleanup scripts failed: %r" % (e,))
     # 先用本地样式记忆校正宿主下发的值，再创建 launcher，确保启动即用户设定值
     try:
         restore_style(plugin)
