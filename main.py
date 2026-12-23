@@ -16,7 +16,6 @@ shell_drop.py 的原生 IDropTarget 桩（按源允许的效果回报 COPY/LINK/
 """
 import base64
 import json
-import locale
 import os
 import re
 import shutil
@@ -648,9 +647,12 @@ def _as_bool(v):
 
 
 def _script_codec(key):
-    if key == "default":
-        return locale.getpreferredencoding(False) or "mbcs"
     return _SCRIPT_CODECS.get(key, "mbcs")
+
+
+def _normalize_crlf(text):
+    """统一成 Windows CRLF：cmd.exe 对纯 LF 的批处理解析不稳定。"""
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
 
 
 def _quote_win_arg(s):
@@ -680,7 +682,8 @@ def run_script_item(plugin, item):
         log("run_script_item: empty script")
         return
     stype = str(item.get("scriptType") or "CMD_K")
-    workdir = str(item.get("workdir") or "").strip()
+    workdir = str(item.get("workdir") or "").strip() or os.path.join(
+        os.environ.get("USERPROFILE") or os.path.expanduser("~"), "Desktop")
     admin = _as_bool(item.get("admin"))
     params = str(item.get("params") or "").strip()
     # 隐藏窗口不支持管理员运行（与同类工具限制一致）
@@ -701,9 +704,10 @@ def run_script_item(plugin, item):
     try:
         with open(path, "w", encoding=_script_codec(item.get("encoding")),
                   newline="") as f:
-            f.write(content)
+            f.write(_normalize_crlf(content))
     except Exception as e:
         log("script write failed: %r" % (e,))
+        notice(plugin, "脚本写入失败，请检查「文件编码」设置：%s" % e, "error")
         return
 
     # 不再定时删除：长脚本可能运行超过 2 分钟，定时删会导致中途失败。
@@ -1323,7 +1327,7 @@ def open_script_form(plugin, mode, item=None):
                 field("工作目录", {
                     "type": "input", "id": "sc_workdir",
                     "value": it.get("workdir", ""), "live": True,
-                    "placeholder": "留空则用桌面/资源管理器当前目录"}),
+                    "placeholder": "留空则用桌面"}),
                 {"type": "checkbox", "id": "sc_admin", "label": "用管理员身份运行",
                  "value": bool(it.get("admin", False))},
                 {"type": "text",
