@@ -755,9 +755,6 @@ def run_item(plugin, item):
             r = plugin.tool("open_url", url=value)
             if isinstance(r, dict) and r.get("error"):
                 log("open_url failed: %r" % (r["error"],))
-        elif kind == "text":
-            plugin.tool("clipboard_copy", text=value)
-            log("copied text: %s" % value[:30])
         elif kind == "search":
             # 搜索框：弹输入框，确认后把关键词填进模板用浏览器打开
             open_search_box(plugin, item)
