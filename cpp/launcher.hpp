@@ -250,6 +250,8 @@ private:
     double left_at_ = 0.0;
     double hide_at_ = 0.0;
     bool rearm_ = true, pending_hide_ = false, keep_pending_ = false;
+    // 新机首次启动：顶部居中常驻，等鼠标移进面板一次、再移出后才转入贴边隐藏
+    bool first_visit_ = false;
     double keep_until_ = 0.0;
     double last_activity_ = 0.0, last_trim_ = 0.0;
     POINT last_cursor_ = { -1, -1 };
@@ -868,12 +870,14 @@ private:
         RECT rc; GetWindowRect(h, &rc);
         dock_along_ = (e == "top" || e == "bottom") ? rc.left : rc.top;
         mode_ = "docked"; edge_ = e; shown_ = true; left_at_ = 0.0;
+        first_visit_ = false;
         RpcHost::debug("[cpp-launcher] dock enter edge=" + e);
     }
     void leave_dock() {
         cancel_anim();
         bool was_hidden = (mode_ == "docked" && !shown_);
         mode_ = "free"; edge_.clear(); shown_ = true; left_at_ = 0.0;
+        first_visit_ = false;
         dock_z_restore();
         if (was_hidden && hwnd_.load()) {
             Rect mon, work; work_area(hwnd_.load(), mon, work);
@@ -978,6 +982,11 @@ private:
         }
         if (pending_hide_) { if (!inside) do_pending_hide(); return; }
         if (!dock_on_ || mode_ != "docked") return;
+        // 首次常驻：鼠标还没进过面板前不自动收起；进过一次之后再移出就正常贴边隐藏
+        if (first_visit_) {
+            if (inside) { first_visit_ = false; left_at_ = 0.0; }
+            else return;
+        }
         Rect mon, work; work_area(h, mon, work);
         int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
         int sx, sy, hx, hy;
@@ -1363,6 +1372,17 @@ private:
                 } else if (work.l <= sx && sx <= work.r - sw && work.t <= sy && sy <= work.b - sh) {
                     W = sw; H = sh; x = sx; y = sy;
                 }
+            } else {
+                // 新机首次启动：默认尺寸对齐当前面板（REF_DPI 基准 1236x272，按当前 DPI 等比缩放），
+                // 顶部居中常驻；等鼠标移进面板一次、再移出后才转入贴边隐藏。
+                auto mn0 = min_size();
+                W = std::max(mn0.first, std::min((int)std::lround(1236 * dpi_scale_), work.r - work.l));
+                H = std::max(mn0.second, std::min((int)std::lround(272 * dpi_scale_), work.b - work.t));
+                x = work.l + (work.r - work.l - W) / 2;
+                y = work.t;
+                dock_along_ = x;
+                mode_ = "docked"; edge_ = "top"; shown_ = true;
+                first_visit_ = true;
             }
         }
         // 出生即置顶：对 WS_EX_NOACTIVATE 工具窗口，事后用 SetWindowPos(HWND_TOPMOST)

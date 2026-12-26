@@ -1105,13 +1105,20 @@ private:
         std::string mode = st.is_object() && st.find("mode") ? st["mode"].as_string() : "";
         if (mode == "search") {
             std::string q = ui_str(values, "sb_q");
+            // 与 Python 版 str(values.get("sb_q", "")).strip() 一致
+            size_t b = 0, e = q.size();
+            while (b < e && (q[b] == ' ' || q[b] == '\t' || q[b] == '\r' || q[b] == '\n')) ++b;
+            while (e > b && (q[e - 1] == ' ' || q[e - 1] == '\t' || q[e - 1] == '\r' || q[e - 1] == '\n')) --e;
+            q = q.substr(b, e - b);
             if (!q.empty()) {
                 std::string tpl = st.find("template") ? st["template"].as_string() : "";
                 std::string enc = url_encode(q);
                 std::string url = (tpl.find("{q}") != std::string::npos)
-                    ? tpl.replace(tpl.find("{q}"), 2, enc) : tpl + enc;
-                Json a = jobj(); a["url"] = Json::string(url);
-                host_->tool("open_url", a);
+                    ? tpl.replace(tpl.find("{q}"), 3, enc) : tpl + enc;
+                // 直接用系统默认浏览器打开，与 Python 版 plugin.tool("open_url")
+                // 的最终效果一致；Win顺 Setting.browser 为空时宿主 open_url 会静默不动作。
+                shell_exec(utf8_to_wide(url), L"", L"", SW_SHOWNORMAL, L"");
+                RpcHost::debug("[cpp-search] open url=" + url);
             }
             return;
         }

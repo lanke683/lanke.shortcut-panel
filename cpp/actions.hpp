@@ -355,8 +355,9 @@ inline std::string url_encode(const std::string& s) {
     std::string out;
     const char* hex = "0123456789ABCDEF";
     for (unsigned char c : bytes) {
+        // 与 Python 版 urllib.parse.quote(q) 一致：默认 safe='/'，不转义斜杠
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+            c == '-' || c == '_' || c == '.' || c == '~' || c == '/') out += (char)c;
         else { out += '%'; out += hex[c >> 4]; out += hex[c & 0xF]; }
     }
     return out;

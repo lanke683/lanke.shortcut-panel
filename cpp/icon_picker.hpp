@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "store.hpp"
+#include "geom.hpp"
 #include "icons.hpp"
 #include <windows.h>
 #include <commdlg.h>
@@ -195,14 +196,22 @@ inline std::vector<IconEntry> build_icon_entries(Store& store, const std::wstrin
 }
 
 // 与 Python 版 icon_grid.py 一致的深色原生窗口图标选择器
+// 布局常量以 192 DPI 为基准（与 launcher.hpp 的 REF_DPI 一致），
+// 按当前主屏 DPI 等比缩放，避免新机在不同缩放下窗口/图标/文字比例失调。
 class IconPickerState {
 public:
+    static const int PICKER_REF_DPI = 192;
+
     IconPickerState(Store& store, std::wstring plugin_dir, std::string current)
         : store_(store), plugin_dir_(std::move(plugin_dir)), current_(std::move(current)) {
+        scale_ = std::max(0.25, std::min(4.0, primary_dpi() / (double)PICKER_REF_DPI));
+        w_ = S(BASE_W);
+        h_ = S(BASE_H);
         entries_ = build_icon_entries(store_, plugin_dir_);
         selected_ = current_;
         apply_filter();
     }
+    int S(int v) const { return std::max(1, (int)std::lround(v * scale_)); }
 
     std::string show(HWND /*owner*/) {
         RpcHost::debug("[cpp-picker] show enter");
@@ -336,6 +345,7 @@ private:
     std::vector<IconEntry> entries_, shown_;
     std::string selected_, result_;
     HWND hwnd_ = nullptr;
+    double scale_ = 1.0;
     int w_ = BASE_W, h_ = BASE_H;
     int cell_w_ = 0, rows_ = 1, max_scroll_ = 0, scroll_ = 0;
     std::wstring query_;
@@ -347,13 +357,13 @@ private:
     std::unordered_map<std::wstring, std::unique_ptr<Gdiplus::Bitmap> > bmp_cache_;
 
     void make_fonts() {
-        font_name_ = CreateFontW(-19, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        font_name_ = CreateFontW(-S(19), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                                  OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        font_mdl2_ = CreateFontW(-ICON_SIDE, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        font_mdl2_ = CreateFontW(-S(ICON_SIDE), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                                  OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
-        font_emoji_ = CreateFontW(-ICON_SIDE, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        font_emoji_ = CreateFontW(-S(ICON_SIDE), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                                   OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                   DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Emoji");
     }
@@ -431,9 +441,9 @@ private:
     }
 
     void layout() {
-        cell_w_ = std::max(40, (w_ - PAD * 2 - SCROLL_W) / COLS);
-        int grid_h = std::max(0, h_ - FOOTER_H - GRID_Y - GRID_PAD_BOTTOM);
-        rows_ = std::max(1, grid_h / CELL_H);
+        cell_w_ = std::max(S(40), (w_ - S(PAD) * 2 - S(SCROLL_W)) / COLS);
+        int grid_h = std::max(0, h_ - S(FOOTER_H) - S(GRID_Y) - S(GRID_PAD_BOTTOM));
+        rows_ = std::max(1, grid_h / S(CELL_H));
         int total_rows = ((int)shown_.size() + COLS - 1) / COLS;
         max_scroll_ = std::max(0, total_rows - rows_);
         if (scroll_ > max_scroll_) scroll_ = max_scroll_;
@@ -445,42 +455,42 @@ private:
             for (int c = 0; c < COLS; ++c) {
                 int idx = first + r * COLS + c;
                 if (idx >= n) break;
-                int x0 = GRID_X + c * cell_w_, y0 = GRID_Y + r * CELL_H;
-                out.push_back(std::make_pair(idx, mkrect(x0, y0, x0 + cell_w_, y0 + CELL_H)));
+                int x0 = S(GRID_X) + c * cell_w_, y0 = S(GRID_Y) + r * S(CELL_H);
+                out.push_back(std::make_pair(idx, mkrect(x0, y0, x0 + cell_w_, y0 + S(CELL_H))));
             }
         }
         return out;
     }
     RECT scr_rect() const {
-        return mkrect(w_ - PAD - SCROLL_W, GRID_Y, w_ - PAD, GRID_Y + rows_ * CELL_H);
+        return mkrect(w_ - S(PAD) - S(SCROLL_W), S(GRID_Y), w_ - S(PAD), S(GRID_Y) + rows_ * S(CELL_H));
     }
     RECT thumb_rect() const {
         RECT s = scr_rect();
-        int track_top = s.top + SCR_ARROW, track_bot = s.bottom - SCR_ARROW;
+        int track_top = s.top + S(SCR_ARROW), track_bot = s.bottom - S(SCR_ARROW);
         int track_h = std::max(1, track_bot - track_top);
-        int thumb_h = std::max(24, (int)(track_h * rows_ / (double)(rows_ + max_scroll_)));
+        int thumb_h = std::max(S(24), (int)(track_h * rows_ / (double)(rows_ + max_scroll_)));
         int pos = max_scroll_ <= 0 ? 0 : (int)((track_h - thumb_h) * scroll_ / (double)max_scroll_);
-        return mkrect(s.left + 2, track_top + pos, s.right - 2, track_top + pos + thumb_h);
+        return mkrect(s.left + S(2), track_top + pos, s.right - S(2), track_top + pos + thumb_h);
     }
-    RECT search_rect() const    { return mkrect(PAD, 18, PAD + 320, 70); }
-    RECT search_btn_rect() const{ return mkrect(PAD + 330, 18, PAD + 430, 70); }
-    RECT local_btn_rect() const { return mkrect(w_ - PAD - 210, 18, w_ - PAD, 70); }
+    RECT search_rect() const    { return mkrect(S(PAD), S(18), S(PAD + 320), S(70)); }
+    RECT search_btn_rect() const{ return mkrect(S(PAD + 330), S(18), S(PAD + 430), S(70)); }
+    RECT local_btn_rect() const { return mkrect(w_ - S(PAD) - S(210), S(18), w_ - S(PAD), S(70)); }
     std::map<std::string, RECT> footer_rects() const {
-        int y0 = h_ - FOOTER_H + 15;
+        int y0 = h_ - S(FOOTER_H) + S(15);
         std::map<std::string, RECT> m;
-        m["delete"] = mkrect(PAD, y0, PAD + 110, y0 + 46);
-        m["cancel"] = mkrect(w_ - PAD - 120, y0, w_ - PAD, y0 + 46);
-        m["ok"]     = mkrect(w_ - PAD - 272, y0, w_ - PAD - 132, y0 + 46);
+        m["delete"] = mkrect(S(PAD), y0, S(PAD + 110), y0 + S(46));
+        m["cancel"] = mkrect(w_ - S(PAD) - S(120), y0, w_ - S(PAD), y0 + S(46));
+        m["ok"]     = mkrect(w_ - S(PAD) - S(272), y0, w_ - S(PAD) - S(132), y0 + S(46));
         return m;
     }
     struct ConfirmRects { RECT dlg, cancel, ok; };
     ConfirmRects confirm_rects() const {
-        int dw = 380, dh = 176, x0 = (w_ - dw) / 2, y0 = (h_ - dh) / 2;
-        int x1 = x0 + dw, y1 = y0 + dh, bw = 110, bh = 42, gap = 16;
+        int dw = S(380), dh = S(176), x0 = (w_ - dw) / 2, y0 = (h_ - dh) / 2;
+        int x1 = x0 + dw, y1 = y0 + dh, bw = S(110), bh = S(42), gap = S(16);
         ConfirmRects c;
         c.dlg = mkrect(x0, y0, x1, y1);
-        c.cancel = mkrect(x1 - PAD - bw - gap - bw, y1 - 22 - bh, x1 - PAD - bw - gap, y1 - 22);
-        c.ok = mkrect(x1 - PAD - bw, y1 - 22 - bh, x1 - PAD, y1 - 22);
+        c.cancel = mkrect(x1 - S(PAD) - bw - gap - bw, y1 - S(22) - bh, x1 - S(PAD) - bw - gap, y1 - S(22));
+        c.ok = mkrect(x1 - S(PAD) - bw, y1 - S(22) - bh, x1 - S(PAD), y1 - S(22));
         return c;
     }
 
@@ -521,7 +531,7 @@ private:
         COLORREF bg = primary ? ((hot || pressed) ? C_ACCENT_HOVER() : C_ACCENT())
                               : ((hot || pressed) ? C_BTN_HOVER() : C_BTN_BG());
         COLORREF fg = primary ? RGB(255, 255, 255) : (enabled ? C_TEXT() : C_DIM());
-        round_rect(mem, r, 10, 10, bg, primary ? bg : C_BORDER());
+        round_rect(mem, r, S(10), S(10), bg, primary ? bg : C_BORDER());
         SelectObject(mem, font_name_);
         text_in(mem, r, text, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
@@ -577,19 +587,19 @@ private:
         int cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
         int side = std::min(box.right - box.left, box.bottom - box.top) * 2 / 3;
         round_rect(mem, mkrect(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2),
-                   3, 3, C_SCR_BG(), C_SCR_THUMB());
+                   S(3), S(3), C_SCR_BG(), C_SCR_THUMB());
     }
 
     void paint_confirm(HDC mem) {
         ConfirmRects c = confirm_rects();
         fill_rect(mem, mkrect(0, 0, w_, h_), RGB(0, 0, 0));
-        round_rect(mem, c.dlg, 12, 12, C_BG(), C_BORDER());
+        round_rect(mem, c.dlg, S(12), S(12), C_BG(), C_BORDER());
         SelectObject(mem, font_name_);
-        text_in(mem, mkrect(c.dlg.left + 22, c.dlg.top + 16, c.dlg.right - 22, c.dlg.top + 48),
+        text_in(mem, mkrect(c.dlg.left + S(22), c.dlg.top + S(16), c.dlg.right - S(22), c.dlg.top + S(48)),
                 confirm_.failed ? L"删除失败" : L"删除图标", C_TEXT(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         std::wstring msg = confirm_.failed ? confirm_.title
             : (L"确定从图标库删除「" + confirm_.title + L"」吗？");
-        text_in(mem, mkrect(c.dlg.left + 22, c.dlg.top + 50, c.dlg.right - 22, c.dlg.top + 100),
+        text_in(mem, mkrect(c.dlg.left + S(22), c.dlg.top + S(50), c.dlg.right - S(22), c.dlg.top + S(100)),
                 msg, C_DIM(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if (confirm_.failed) {
             draw_button(mem, c.ok, L"确定", "dlg_ok", true, false, true);
@@ -611,9 +621,9 @@ private:
 
         // 搜索行
         RECT sr = search_rect();
-        round_rect(mem, sr, 10, 10, C_INPUT_BG(), C_ACCENT());
+        round_rect(mem, sr, S(10), S(10), C_INPUT_BG(), C_ACCENT());
         SelectObject(mem, font_name_);
-        text_in(mem, mkrect(sr.left + 10, sr.top, sr.right - 6, sr.bottom),
+        text_in(mem, mkrect(sr.left + S(10), sr.top, sr.right - S(6), sr.bottom),
                 query_.empty() ? L"搜索图标" : query_, query_.empty() ? C_DIM() : C_TEXT(),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         draw_button(mem, search_btn_rect(), L"搜索", "search", false, false, true);
@@ -627,15 +637,15 @@ private:
             const IconEntry& e = shown_[idx];
             bool is_sel = (e.value == selected_);
             bool is_hov = (hover_.kind == 4 && hover_.idx == idx);
-            RECT gx = mkrect(r.left + CELL_GAP, r.top + CELL_GAP, r.right - CELL_GAP, r.bottom - CELL_GAP);
+            RECT gx = mkrect(r.left + S(CELL_GAP), r.top + S(CELL_GAP), r.right - S(CELL_GAP), r.bottom - S(CELL_GAP));
             if (is_sel || is_hov)
-                round_rect(mem, gx, 8, 8, is_sel ? C_CELL_SEL() : C_CELL_HOVER(), is_sel ? C_CELL_SEL() : C_CELL_HOVER());
-            int iy1 = gx.bottom - NAME_H;
-            int side = std::min(ICON_SIDE, std::min((int)(gx.right - gx.left - 6), (int)(iy1 - gx.top - 4)));
+                round_rect(mem, gx, S(8), S(8), is_sel ? C_CELL_SEL() : C_CELL_HOVER(), is_sel ? C_CELL_SEL() : C_CELL_HOVER());
+            int iy1 = gx.bottom - S(NAME_H);
+            int side = std::min(S(ICON_SIDE), std::min((int)(gx.right - gx.left - S(6)), (int)(iy1 - gx.top - S(4))));
             int bx = gx.left + (gx.right - gx.left - side) / 2;
             int by = gx.top + (iy1 - gx.top - side) / 2;
             RECT box = mkrect(bx, by, bx + side, by + side);
-            int pad = std::max(8, side / 4);
+            int pad = std::max(S(8), side / 4);
             RECT draw_rc = mkrect(bx - pad, by - pad, bx + side + pad, by + side + pad);
             draw_icon(mem, box, draw_rc, e);
             SelectObject(mem, font_name_);
@@ -647,17 +657,17 @@ private:
         RECT s = scr_rect();
         fill_rect(mem, s, C_SCR_BG());
         SelectObject(mem, font_mdl2_);
-        text_in(mem, mkrect(s.left, s.top, s.right, s.top + SCR_ARROW), L"\uE70E", C_DIM(),
+        text_in(mem, mkrect(s.left, s.top, s.right, s.top + S(SCR_ARROW)), L"\uE70E", C_DIM(),
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        text_in(mem, mkrect(s.left, s.bottom - SCR_ARROW, s.right, s.bottom), L"\uE70D", C_DIM(),
+        text_in(mem, mkrect(s.left, s.bottom - S(SCR_ARROW), s.right, s.bottom), L"\uE70D", C_DIM(),
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        round_rect(mem, thumb_rect(), 4, 4, C_SCR_THUMB(), C_SCR_THUMB());
+        round_rect(mem, thumb_rect(), S(4), S(4), C_SCR_THUMB(), C_SCR_THUMB());
 
         // 底部按钮栏
         HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER());
         HGDIOBJ op = SelectObject(mem, pen);
-        MoveToEx(mem, 0, h_ - FOOTER_H, nullptr);
-        LineTo(mem, w_, h_ - FOOTER_H);
+        MoveToEx(mem, 0, h_ - S(FOOTER_H), nullptr);
+        LineTo(mem, w_, h_ - S(FOOTER_H));
         SelectObject(mem, op); DeleteObject(pen);
         auto fr = footer_rects();
         draw_button(mem, fr["delete"], L"删除", "delete", false, false, can_delete());
@@ -688,8 +698,8 @@ private:
         if (in_rect(x, y, s)) {
             h.kind = 3;
             if (in_rect(x, y, thumb_rect())) h.name = "thumb";
-            else if (y < s.top + SCR_ARROW) h.name = "up";
-            else if (y > s.bottom - SCR_ARROW) h.name = "down";
+            else if (y < s.top + S(SCR_ARROW)) h.name = "up";
+            else if (y > s.bottom - S(SCR_ARROW)) h.name = "down";
             else h.name = "page";
             return h;
         }
@@ -776,7 +786,7 @@ private:
         if (msg == WM_MOUSEMOVE) {
             if (self->drag_thumb_) {
                 RECT s = self->scr_rect(), t = self->thumb_rect();
-                int track_h = std::max(1, (int)((s.bottom - SCR_ARROW) - (s.top + SCR_ARROW) - (t.bottom - t.top)));
+                int track_h = std::max(1, (int)((s.bottom - self->S(SCR_ARROW)) - (s.top + self->S(SCR_ARROW)) - (t.bottom - t.top)));
                 int delta = y - self->drag_start_y_;
                 int step = self->max_scroll_ ? (int)(delta * self->max_scroll_ / (double)track_h + 0.5) : 0;
                 self->scroll_ = std::max(0, std::min(self->max_scroll_, self->drag_start_scroll_ + step));
@@ -797,7 +807,7 @@ private:
                 if (h.name == "up") self->scroll_by(-1);
                 else if (h.name == "down") self->scroll_by(1);
                 else if (h.name == "page") {
-                    int cy = (y - GRID_Y) / CELL_H;
+                    int cy = (y - self->S(GRID_Y)) / self->S(CELL_H);
                     self->scroll_ = std::max(0, std::min(self->max_scroll_, cy - self->rows_ / 2));
                     InvalidateRect(hwnd, nullptr, FALSE);
                 } else if (h.name == "thumb") {

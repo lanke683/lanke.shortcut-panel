@@ -3,7 +3,7 @@
   "manifest": 1,
   "id": "lanke.shortcut-panel",
   "name": {"zh": "捷径面板", "en": "Shortcut Panel"},
-  "version": "1.0.10",
+  "version": "1.0.11",
   "description": "可贴边隐藏的悬浮图标面板：拖到屏幕边缘自动吸附收起，鼠标靠近滑出；单击打开程序/文件/文件夹/网址，拖入文件即成磁贴，右键可运行命令或脚本、添加网址搜索与收藏夹。随 Win顺 启动。",
   "license": "MIT",
   "author": "lanke683",
