@@ -683,6 +683,8 @@ def _bind():
     u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = ctypes.c_long
     u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     u.GetAsyncKeyState.argtypes = [ctypes.c_int]
     u.GetAsyncKeyState.restype = ctypes.c_short
@@ -856,6 +858,11 @@ _bind()
 # 真实图标缓存：路径 -> HICON（进程内复用，避免每次重绘都向 shell 要图标）
 _ICON_CACHE = {}
 
+# 弹层专用小图标缓存（48x48）：弹层只把图标画到 16~32 px，无需 256x256 源图。
+# 关闭弹层时整批释放，避免反复打开文件夹弹层导致内存只增不减。
+_ICON_CACHE_POPUP = {}
+_POPUP_ICON_MAX = 128
+
 # ---- .lnk 快捷方式目标解析：用真实目标取图标，去掉左下角小箭头 ----
 class _GUID(ctypes.Structure):
     _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
@@ -871,9 +878,10 @@ _IID_ISHELL_LINKW = _mk_guid(0x000214F9, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46)
 _IID_IPERSIST_FILE = _mk_guid(0x0000010B, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46)
 _LNK_CACHE = {}  # lnk 规范路径 -> 目标路径（None 表示失败，不重复尝试）
 
-# ---- 高清系统图标：SHGetImageList(SHIL_JUMBO) 取 256x256 HICON ----
-# 系统默认 SHGFI_LARGEICON 只给 32x32，放大到磁贴(55+ / 高DPI)必然锯齿。
-# Jumbo 图标列表给 256x256，缩小绘制才清晰。已用独立脚本验证本机能稳定取到 256x256。
+# ---- 系统图标列表：磁贴取 SHIL_JUMBO 的 256x256，弹层取 SHIL_EXTRALARGE 的 48x48 ----
+# 磁贴尺寸 55+ / 高DPI 需要 Jumbo 缩小绘制才无锯齿；弹层图标只画 16~32 px，
+# 用 48x48 源图已足够（1.5~3 倍超采样），避免为每个弹层文件缓存 256x256 大图。
+SHIL_EXTRALARGE = 2
 SHIL_JUMBO = 4
 SHGFI_SYSICONINDEX = 0x000004000
 ILD_TRANSPARENT = 0x00000001
@@ -882,16 +890,15 @@ _IID_IImageList = _mk_guid(0x46EB5926, 0x582E, 0x4017,
 # IImageList vtable 布局：0-2 = IUnknown, 10 = GetIcon(int, uint, HICON*)
 _GetIconProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int,
                                    ctypes.c_uint, ctypes.POINTER(wintypes.HICON))
-_JUMBO_LIST = None          # 进程内复用一个 IImageList 指针
-_JUMBO_LIST_TRIED = False
+_IMAGE_LISTS = {}
+_IMAGE_LISTS_TRIED = set()
 
 
-def _jumbo_list():
-    """取 IImageList(Jumbo) 指针，进程内缓存；失败返回 None 后不再重试。"""
-    global _JUMBO_LIST, _JUMBO_LIST_TRIED
-    if _JUMBO_LIST_TRIED:
-        return _JUMBO_LIST
-    _JUMBO_LIST_TRIED = True
+def _image_list(which):
+    """按 SHIL_* 取 IImageList 指针并进程内缓存；失败返回 None 后不再重试。"""
+    if which in _IMAGE_LISTS_TRIED:
+        return _IMAGE_LISTS.get(which)
+    _IMAGE_LISTS_TRIED.add(which)
     try:
         try:
             fn = shell32.SHGetImageList
@@ -900,17 +907,22 @@ def _jumbo_list():
         fn.argtypes = [ctypes.c_int, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
         fn.restype = ctypes.c_long
         p = ctypes.c_void_p()
-        hr = fn(SHIL_JUMBO, ctypes.byref(_IID_IImageList), ctypes.byref(p))
+        hr = fn(which, ctypes.byref(_IID_IImageList), ctypes.byref(p))
         if hr == 0 and p.value:
-            _JUMBO_LIST = p
+            _IMAGE_LISTS[which] = p
     except Exception:
-        _JUMBO_LIST = None
-    return _JUMBO_LIST
+        pass
+    return _IMAGE_LISTS.get(which)
 
 
-def _hd_icon_from_index(iicon):
-    """按系统图标索引从 Jumbo 列表取 256x256 HICON；失败返回 None。"""
-    p = _jumbo_list()
+def _jumbo_list():
+    """取 IImageList(Jumbo) 指针，进程内缓存；失败返回 None 后不再重试。"""
+    return _image_list(SHIL_JUMBO)
+
+
+def _hd_icon_from_index(iicon, which=SHIL_JUMBO):
+    """按系统图标索引从指定 IImageList 取 HICON；失败返回 None。"""
+    p = _image_list(which)
     if not p or iicon < 0:
         return None
     try:
@@ -1015,8 +1027,9 @@ def open_shell(path):
         return False
 
 
-def _shell_icon(path):
-    """取文件/文件夹的真实系统图标（HICON），失败返回 None。结果缓存复用。"""
+def _shell_icon(path, small=False):
+    """取文件/文件夹的真实系统图标（HICON），失败返回 None。结果缓存复用。
+    small=True 供弹层使用：取 48x48 源图，放入可随时释放的独立缓存。"""
     if not path:
         return None
     # .lnk 快捷方式：换成真实目标再取图标，避免系统叠加的小箭头；
@@ -1027,17 +1040,19 @@ def _shell_icon(path):
             path = target
     is_virtual = path.startswith("::{") or path.lower().startswith("shell:")
     key = path.upper() if is_virtual else os.path.normcase(os.path.abspath(path))
-    if key in _ICON_CACHE:
-        return _ICON_CACHE[key]
+    cache = _ICON_CACHE_POPUP if small else _ICON_CACHE
+    which = SHIL_EXTRALARGE if small else SHIL_JUMBO
+    if key in cache:
+        return cache[key]
     hicon = None
     try:
-        # 优先走高清：先取系统图标索引，再从 Jumbo 列表取 256x256，
-        # 磁贴/菜单按目标尺寸缩小绘制，避免小图放大的锯齿。
+        # 先取系统图标索引，再从对应的 IImageList 取 HICON：
+        # 磁贴用 Jumbo 256x256，弹层用 ExtraLarge 48x48，都按目标尺寸缩小绘制。
         fi = SHFILEINFOW()
         if os.path.exists(path):
             shell32.SHGetFileInfoW(path, 0, ctypes.byref(fi),
                                    ctypes.sizeof(fi), SHGFI_SYSICONINDEX)
-            hicon = _hd_icon_from_index(fi.iIcon)
+            hicon = _hd_icon_from_index(fi.iIcon, which)
         elif path.startswith("::{") or path.lower().startswith("shell:"):
             # Shell 虚拟项（此电脑/回收站等）：解析成 PIDL 后取真实系统图标。
             # 这是纯 API 调用，在窗口线程正常执行，不涉及 COM 拖放回调。
@@ -1051,9 +1066,9 @@ def _shell_icon(path):
                     flags = SHGFI_SYSICONINDEX | SHGFI_PIDL
                     shell32.SHGetFileInfoW(ctypes.cast(pidl, wintypes.LPCWSTR), 0,
                                            ctypes.byref(fi), ctypes.sizeof(fi), flags)
-                    hicon = _hd_icon_from_index(fi.iIcon)
+                    hicon = _hd_icon_from_index(fi.iIcon, which)
                     ole32.CoTaskMemFree(pidl)
-        # 高清路径失败时回退到旧的 32x32 取法，保证不丢图标
+        # 图标列表路径失败时回退到旧的 32x32 取法，保证不丢图标
         if not hicon:
             fi2 = SHFILEINFOW()
             if os.path.exists(path):
@@ -1062,7 +1077,14 @@ def _shell_icon(path):
                 hicon = fi2.hIcon
     except Exception:
         hicon = None
-    _ICON_CACHE[key] = hicon
+    if small and len(cache) >= _POPUP_ICON_MAX:
+        try:
+            old_h = cache.pop(next(iter(cache)))
+            if old_h:
+                u.DestroyIcon(wintypes.HICON(old_h))
+        except Exception:
+            pass
+    cache[key] = hicon
     return hicon
 
 
@@ -1125,6 +1147,17 @@ def _init_gdiplus():
     return False
 
 
+def clear_popup_icon_cache():
+    """弹层关闭时释放弹层专用 48x48 图标，保留主面板 256x256 高清缓存。"""
+    for h in list(_ICON_CACHE_POPUP.values()):
+        if h:
+            try:
+                u.DestroyIcon(wintypes.HICON(h))
+            except Exception:
+                pass
+    _ICON_CACHE_POPUP.clear()
+
+
 def clear_icon_caches():
     """刷新时清掉所有图标/路径缓存，让磁贴图标按磁盘最新状态重新读取。
     场景：增删改文件夹内容、卸载程序、快捷方式目标变化后，右键「刷新」即可看到
@@ -1146,6 +1179,7 @@ def clear_icon_caches():
             except Exception:
                 pass
     _PIC_CACHE.clear()
+    clear_popup_icon_cache()
 
 
 def _img_from_file_unlocked(path):
@@ -1624,7 +1658,8 @@ class Launcher:
         self.dpi_scale = 1.0
         self.tile = self._tile_from_gap()
         self.alpha = _alpha255(hooks.get("alpha", 92))
-        self.topmost = bool(hooks.get("topmost", False))
+        # 默认置顶，与 plugin.json alwaysOnTop.default=true 一致
+        self.topmost = bool(hooks.get("topmost", True))
         self.dock_on = bool(hooks.get("dock_on", True))
         self.snap_zone = 40
         self.band = 8             # 贴边触发带收窄到屏幕最边缘 8 物理像素：鼠标去点浏览器标签关闭按钮时不会误弹出
@@ -2559,6 +2594,19 @@ class Launcher:
             u.SetWindowPos(self.hwnd, 0, nx, ny, 0, 0,
                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
 
+    def _sync_topmost(self):
+        """置顶开关与实际层级对齐：贴边滑出/宿主重排等会让 WS_EX_TOPMOST
+        悄悄丢失，而菜单里的「置顶」仍显示勾选。按 self.topmost 自愈，
+        不勾时仍保持普通层。"""
+        if not self.hwnd:
+            return
+        has = bool(u.GetWindowLongW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+        if has == bool(self.topmost):
+            return
+        u.SetWindowPos(self.hwnd,
+                       HWND_TOPMOST if self.topmost else HWND_NOTOPMOST, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
     def _dock_z_top(self):
         """贴边滑入时的层级：严格跟随置顶开关。
         勾=TOPMOST（谁都盖不住），不勾=普通层（浏览器等可盖住）。
@@ -2909,6 +2957,7 @@ class Launcher:
                     pass
         self._menus = []
         self._menu_by_hwnd = {}
+        clear_popup_icon_cache()
 
     def _freeze_ui(self):
         """弹层关闭瞬间冻结面板输入：返回手势后续的 UP / 双击第二击落到面板时
@@ -3170,7 +3219,7 @@ class Launcher:
                 if not drawn:
                     # 用户没选 img:/ic: 时一律用真实图标：有 iconPath 就画文件/文件夹原本的系统图标。
                     # ph: 只是自动填充的兜底字形标记，不代表用户选过图标，不能挡住真实图标。
-                    hicon = _shell_icon(ii.get("iconPath") or "") if ii.get("iconPath") else None
+                    hicon = _shell_icon(ii.get("iconPath") or "", small=True) if ii.get("iconPath") else None
                     if hicon:
                         u.DrawIconEx(mem, ix, iy, hicon, isz, isz, 0, None, DI_NORMAL)
                         drawn = True
@@ -3701,6 +3750,7 @@ class Launcher:
             self.request_hide(immediate=True)
             return 0
         if msg == APP_SHOW:
+            self._sync_topmost()
             self._pending_hide = False
             u.ShowWindow(hwnd, SW_SHOW)
             # 收起态下重新打开：先滑入屏幕，否则显示的是屏幕外窗口，看不见
@@ -3753,6 +3803,7 @@ class Launcher:
                 self._leave_dock()
             return 0
         if msg == WM_TIMER:
+            self._sync_topmost()
             self._on_timer()
             return 0
         if msg == WM_DPICHANGED:

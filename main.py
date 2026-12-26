@@ -974,7 +974,7 @@ def open_settings_ui(plugin):
         "s_corner": str(panel_corner(plugin)),
         "s_alpha": str(alpha_pct(plugin)),
         "s_tilealpha": str(tile_alpha(plugin)),
-        "s_top": "1" if s.get("alwaysOnTop", False) else "0",
+        "s_top": "1" if s.get("alwaysOnTop", True) else "0",
         "s_dock": str(s.get("dockEdge", "auto") or "auto"),
     })
     body = {"type": "column", "spacing": 14, "children": [
@@ -985,7 +985,7 @@ def open_settings_ui(plugin):
         _stepper("s_name", "字体大小", name_size(plugin), 9, 32),
         _stepper("s_corner", "面板圆角", panel_corner(plugin), 4, 160),
         _choice("s_top", "面板置顶",
-                "1" if s.get("alwaysOnTop", False) else "0",
+                "1" if s.get("alwaysOnTop", True) else "0",
                 [("0", "关闭"), ("1", "开启")]),
         _choice("s_dock", "贴边隐藏",
                 str(s.get("dockEdge", "auto") or "auto"),
@@ -1042,7 +1042,7 @@ def save_settings_ui(plugin, values):
     save_style(plugin, local)
     try:
         plugin.update_settings(dict(style, **{
-            "alwaysOnTop": str(values.get("s_top", "0")) == "1",
+            "alwaysOnTop": str(values.get("s_top", "1")) == "1",
             "dockEdge": str(values.get("s_dock", "auto")),
         }))
     except Exception as e:
@@ -1521,7 +1521,7 @@ def _hooks(plugin):
         "alpha": s.get("panelAlpha", 92),
         "tileAlpha": tile_alpha(plugin),
         "panelCorner": panel_corner(plugin),
-        "topmost": bool(s.get("alwaysOnTop", False)),
+        "topmost": bool(s.get("alwaysOnTop", True)),
         "dock_on": dock_on(),
     }
 
@@ -2080,7 +2080,7 @@ def on_settings(settings, plugin):
                 LAUNCHER.redraw()
 
             # 置顶：面板自己 1.5 秒内刚切过就跳过，避免回环用旧值覆盖
-            want_top = bool(s.get("alwaysOnTop", False))
+            want_top = bool(s.get("alwaysOnTop", True))
             if _time.time() - getattr(LAUNCHER, "_self_top_at", 0.0) >= 1.5:
                 if want_top != LAUNCHER.topmost:
                     LAUNCHER.set_topmost(want_top)
