@@ -28,12 +28,14 @@ static const UINT APP_HIDE = WM_APP + 2;
 static const UINT APP_REFRESH = WM_APP + 3;
 static const UINT APP_QUIT = WM_APP + 4;
 static const UINT APP_TOP = WM_APP + 5;
-static const UINT APP_DOCK = WM_APP + 6;
 static const UINT APP_REDRAW = WM_APP + 7;
 static const UINT APP_RELOAD = WM_APP + 8;
 static const UINT APP_STYLE = WM_APP + 9;
 static const UINT TIMER_ID = 1;
 static const UINT ANIM_TIMER_ID = 2;
+// style.json / window.json 中的数值以 200% 缩放（192 DPI）下的物理像素为基准，
+// 即 96 DPI 逻辑像素的 2 倍；固定基准可保证不同缩放的设备视觉比例一致。
+static const int REF_DPI = 192;
 
 struct LauncherCallbacks {
     std::function<void(const Json&)> launch;
@@ -43,7 +45,6 @@ struct LauncherCallbacks {
     std::function<void(const std::string&)> on_tab;
     std::function<void(int, int, int, int, const std::string&, const std::string&)> save_window;
     std::function<void(bool)> on_top_changed;
-    std::function<void(bool)> on_dock_changed;
     std::function<void(const Json&, const std::string&, bool)> rename_apply;
     std::function<void(const std::string&)> ui_command;
     std::function<void(const std::string&, const Json&)> item_command;
@@ -56,7 +57,7 @@ public:
              const LauncherCallbacks& cbs)
         : host_(host), icons_(icons), plugin_dir_(plugin_dir), data_dir_(data_dir),
           settings_(settings), data_(data), cbs_(cbs) {
-        base_dpi_ = primary_dpi();
+        base_dpi_ = REF_DPI;
         load_settings(settings_);
         sync_dpi(base_dpi_);
         current_ = data_.find("current") ? data_["current"].as_string() : "";
@@ -85,17 +86,39 @@ public:
     void set_settings_open(bool on) {
         std::lock_guard<std::mutex> lk(mu_);
         settings_open_ = on;
-        if (on) pending_hide_ = false;
+        if (on) { pending_hide_ = false; settings_open_since_ = now_sec(); }
+        // 设置窗打开期间让出顶层（唯一例外），关闭后立刻由 APP_TOP 顶回最高层
+        post(APP_TOP, 0);
     }
+    bool is_settings_open() const { return settings_open_.load(); }
+    // 宿主关闭设置窗口未必发 ui/event close；按实际窗口存在性兜底，避免
+    // settings_open_ 卡住导致面板一直不恢复置顶、贴边滑出被普通窗口盖住。
+    static bool settings_window_present() {
+        bool found = false;
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            if (!IsWindowVisible(h)) return TRUE;
+            wchar_t buf[128];
+            int n = GetWindowTextW(h, buf, 128);
+            if (n > 0 && std::wstring(buf, n).find(L"插件设置") != std::wstring::npos) {
+                *((bool*)lp) = true;
+                return FALSE;
+            }
+            return TRUE;
+        }, (LPARAM)&found);
+        return found;
+    }
+    void refresh_settings_open() {
+        if (!settings_open_.load()) return;
+        if (now_sec() - settings_open_since_ > 1.5 && !settings_window_present()) {
+            settings_open_ = false;
+            post(APP_TOP, 0);
+        }
+    }
+    bool is_topmost() const { return topmost_.load(); }
     void set_topmost(bool on) {
         std::lock_guard<std::mutex> lk(mu_);
         topmost_ = on;
         post(APP_TOP, on ? 1 : 0);
-    }
-    void set_dock(bool on) {
-        std::lock_guard<std::mutex> lk(mu_);
-        dock_on_ = on;
-        post(APP_DOCK, on ? 1 : 0);
     }
     void toggle_top_from_ui() {
         bool v;
@@ -157,7 +180,6 @@ public:
         sync_dpi(dpi_current_);
         post(APP_STYLE);
         post(APP_TOP, topmost_ ? 1 : 0);
-        post(APP_DOCK, dock_on_ ? 1 : 0);
     }
     void set_data(const Json& d) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -202,18 +224,20 @@ private:
     std::atomic<bool> alive_{ false };
     mutable std::mutex mu_;
 
-    // settings (base values at primary DPI)
+    // settings (base values at REF_DPI = 192, i.e. 2x 96-DPI logical pixels)
     Json settings_, data_;
     int columns_ = 4;
-    int base_icon_size_ = 40, base_name_size_ = 15, base_icon_gap_ = 44;
-    int tile_alpha_pct_ = 92, base_corner_ = SP_CORNER;
-    int alpha_ = alpha255(92);
+    int base_icon_size_ = 46, base_name_size_ = 25, base_icon_gap_ = 42;
+    int tile_alpha_pct_ = 92, base_corner_ = 22;
+    int alpha_ = alpha255(75);
     std::atomic<bool> topmost_{true};   // 默认置顶
-    bool dock_on_ = true, settings_open_ = false;
+    bool dock_on_ = true;
+    std::atomic<bool> settings_open_{false};
     double last_top_log_ = 0.0;
+    double settings_open_since_ = 0.0;
     int base_dpi_ = 96, dpi_current_ = 96;
     double dpi_scale_ = 1.0;
-    int icon_size_ = 40, name_size_ = 15, icon_gap_ = 44, tile_ = 96;
+    int icon_size_ = 46, name_size_ = 25, icon_gap_ = 42, tile_ = 96;
     int sGap_ = SP_GAP, sVGap_ = SP_VGAP, sPad_ = SP_PAD, sTopPad_ = SP_TOP_PAD, sEdge_ = SP_EDGE;
 
     bool is_ui_thread_ = false;
@@ -284,19 +308,20 @@ private:
             return def;
         };
         columns_ = (int)std::max(2, std::min(8, (int)get("columns", nullptr, 4)));
-        base_icon_size_ = (int)std::max(16, std::min(96, (int)get("iconSize", nullptr, 40)));
-        base_name_size_ = (int)std::max(9, std::min(32, (int)get("nameSize", nullptr, 15)));
-        base_icon_gap_ = (int)std::max(42, std::min(160, (int)get("iconGap", nullptr, 44)));
+        base_icon_size_ = (int)std::max(16, std::min(96, (int)get("iconSize", nullptr, 46)));
+        base_name_size_ = (int)std::max(9, std::min(32, (int)get("nameSize", nullptr, 25)));
+        base_icon_gap_ = (int)std::max(42, std::min(160, (int)get("iconGap", nullptr, 42)));
         tile_alpha_pct_ = (int)std::max(0, std::min(100, (int)get("tileAlpha", nullptr, 92)));
-        base_corner_ = (int)std::max(4, std::min(160, (int)get("panelCorner", nullptr, SP_CORNER)));
-        apply_alpha(get("panelAlpha", "alpha", 92));
+        base_corner_ = (int)std::max(4, std::min(160, (int)get("panelCorner", nullptr, 22)));
+        apply_alpha(get("panelAlpha", "alpha", 75));
         // 默认置顶，与 plugin.json alwaysOnTop.default=true 一致；
         // 仅当用户显式关闭（alwaysOnTop=false）时才回到普通窗口层。
         const Json* ao = s.find("alwaysOnTop");
         const Json* tp = s.find("topmost");
-        topmost_ = ao ? ao->as_bool() : (tp ? tp->as_bool() : true);
-        const Json* de = s.find("dockEdge");
-        dock_on_ = de ? de->as_string() != "off" : !(s.find("dock_on") && !s["dock_on"].as_bool());
+        topmost_ = ao ? json_bool(*ao, true) : (tp ? json_bool(*tp, true) : true);
+        // 贴边吸附/自动隐藏常开，不再提供开关：拖到边缘就吸附并隐藏，
+        // 拖离边缘后按自由态停在当前位置并记住，不再自动收起。
+        dock_on_ = true;
     }
 
     void begin_inline_rename(int idx, bool is_cat);
@@ -509,7 +534,11 @@ private:
         } else {
             if (rc.left < work.l || rc.top < work.t || rc.right > work.r || rc.bottom > work.b) return;
         }
-        if (cbs_.save_window) cbs_.save_window(x, y, w, hh, md, ed);
+        // 统一以 REF_DPI 为基准保存，跨不同缩放的设备恢复时按各自 DPI 换算
+        double inv = dpi_scale_ > 0 ? 1.0 / dpi_scale_ : 1.0;
+        if (cbs_.save_window) cbs_.save_window(
+            (int)std::lround(x * inv), (int)std::lround(y * inv),
+            (int)std::lround(w * inv), (int)std::lround(hh * inv), md, ed);
     }
 
     // ---------- drawing ----------
@@ -697,7 +726,9 @@ private:
         DeleteObject(sentinel);
         int r = std::max(4, (int)std::lround(base_corner_ * dpi_scale_));
         HRGN hrgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, r, r);
-        HGDIOBJ old_clip = hrgn ? (HGDIOBJ)SelectClipRgn(mem, hrgn) : nullptr;
+        // SelectClipRgn 返回的是结果码（不是旧 HRGN），不能拿返回值当旧区域还原；
+        // 每帧绘制结束后清空裁剪区，再删临时区域，避免 HRGN 泄漏。
+        if (hrgn) SelectClipRgn(mem, hrgn);
         HBRUSH br = CreateSolidBrush(C_BG);
         FillRect(mem, &full, br);
         DeleteObject(br);
@@ -746,7 +777,7 @@ private:
                 px[3] = 255;
             }
         }
-        if (hrgn) { SelectClipRgn(mem, (HRGN)old_clip); DeleteObject(hrgn); }
+        if (hrgn) { SelectClipRgn(mem, nullptr); DeleteObject(hrgn); }
         HDC screen = GetDC(nullptr);
         BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
         POINT pt = { 0, 0 };
@@ -860,7 +891,9 @@ private:
     void sync_topmost(bool force = false) {
         HWND h = hwnd_.load();
         if (!h || !IsWindow(h)) return;
-        bool want = topmost_.load();
+        // 勾选置顶即最高优先级，唯一例外：右键「插件设置」窗打开期间让出顶层，
+        // 避免面板压在设置窗前面（见截图）；关闭后由 APP_TOP 立刻顶回最高层。
+        bool want = topmost_.load() && !settings_open_.load();
         bool has = (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
         if (!force && want == has) return;
         BOOL ok = SetWindowPos(h, want ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -918,8 +951,9 @@ private:
 
     void on_timer() {
         HWND h = hwnd_.load();
-        sync_topmost();   // 每 45ms 校准一次置顶层级，防止勾选状态下被外部降层
-        if (!h || anim_.active || settings_open_ || dragging_ || active_edit_ || menu_is_busy()) return;
+        refresh_settings_open();
+        sync_topmost();   // 勾选置顶优先级最高：被外部降层时立刻补回，平时零开销
+        if (!h || anim_.active || dragging_ || active_edit_ || menu_is_busy()) return;
         if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) { left_at_ = 0.0; return; }
         double now = now_sec();
         POINT p; GetCursorPos(&p);
@@ -954,7 +988,8 @@ private:
             else if (rearm_) { slide_in(); left_at_ = 0.0; }
         } else {
             if (inside) left_at_ = 0.0;
-            else slide_out();
+            // 设置窗口打开时不自动收起面板，但显式拖动贴边产生的 pending_hide_ 仍照常执行
+            else if (!settings_open_) slide_out();
         }
     }
 
@@ -1076,9 +1111,6 @@ private:
             invalidate();
             return 0;
         }
-        case APP_DOCK:
-            if (!wp && mode_ == "docked") leave_dock();
-            return 0;
         case APP_REDRAW: invalidate(); return 0;
         case WM_TIMER:
             if (wp == ANIM_TIMER_ID) on_anim_tick();
@@ -1275,7 +1307,7 @@ private:
                 if (p) p(2);
             }
         }
-        base_dpi_ = primary_dpi();
+        base_dpi_ = REF_DPI;
         create_menu();
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1298,20 +1330,27 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             Rect mon, work;
             const Json* sv = window_saved_.is_object() ? &window_saved_ : nullptr;
+            double sf = 1.0;
             if (sv && sv->find("x") && sv->find("y")) {
-                int sx = (*sv)["x"].as_int(), sy = (*sv)["y"].as_int();
+                int mdpi = monitor_dpi_from_handle(
+                    monitor_for_point((*sv)["x"].as_int(), (*sv)["y"].as_int()), base_dpi_);
+                sf = std::max(0.25, std::min(4.0, mdpi / (double)(base_dpi_ ? base_dpi_ : REF_DPI)));
+                int sx = (int)std::lround((*sv)["x"].as_int() * sf);
+                int sy = (int)std::lround((*sv)["y"].as_int() * sf);
                 if (!work_area_point(sx, sy, mon, work)) work_area(nullptr, mon, work);
             } else work_area(nullptr, mon, work);
             sync_dpi(monitor_dpi_from_handle(monitor_for_point((mon.l + mon.r) / 2, (mon.t + mon.b) / 2), base_dpi_));
+            sf = dpi_scale_;
             make_fonts();
             auto sz = layout_size();
             W = sz.first; H = sz.second;
             x = work.r - W - 20; y = work.t + 20;
             if (sv && sv->find("x") && sv->find("y") && sv->find("w") && sv->find("h")) {
-                int sx = (*sv)["x"].as_int(), sy = (*sv)["y"].as_int();
+                int sx = (int)std::lround((*sv)["x"].as_int() * sf);
+                int sy = (int)std::lround((*sv)["y"].as_int() * sf);
                 auto mn = min_size();
-                int sw = std::max(mn.first, std::min((*sv)["w"].as_int(), work.r - work.l));
-                int sh = std::max(mn.second, std::min((*sv)["h"].as_int(), work.b - work.t));
+                int sw = std::max(mn.first, std::min((int)std::lround((*sv)["w"].as_int() * sf), work.r - work.l));
+                int sh = std::max(mn.second, std::min((int)std::lround((*sv)["h"].as_int() * sf), work.b - work.t));
                 std::string smd = sv->find("mode") ? (*sv)["mode"].as_string() : "free";
                 std::string sed = sv->find("edge") ? (*sv)["edge"].as_string() : "";
                 if (dock_on_ && smd == "docked" && (sed == "top" || sed == "bottom" || sed == "left" || sed == "right")) {
@@ -1326,7 +1365,12 @@ private:
                 }
             }
         }
-        HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        // 出生即置顶：对 WS_EX_NOACTIVATE 工具窗口，事后用 SetWindowPos(HWND_TOPMOST)
+        // 补置顶可能在系统重排 Z 序前一直不落位（勾着置顶却被最大化窗口盖住）。
+        // 建窗时直接带 WS_EX_TOPMOST，之后只在用户切换 / 设置窗开关时事件驱动调整。
+        DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if (topmost_.load() && !settings_open_.load()) ex_style |= WS_EX_TOPMOST;
+        HWND h = CreateWindowExW(ex_style,
                                  L"LankeShortcutPanelWin", L"捷径面板", WS_POPUP,
                                  x, y, W, H, nullptr, nullptr, GetModuleHandleW(nullptr), this);
         if (!h) { RpcHost::debug("[cpp-launcher] CreateWindowExW failed"); return; }
@@ -1336,19 +1380,8 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             sync_dpi(window_dpi(h));
             make_fonts();
-            // 记忆尺寸装不下全部磁贴时按内容自适应放大，避免只显示前几项。
-            if (mode_ != "docked") {
-                auto need = layout_size();
-                Rect mon, work; work_area(h, mon, work);
-                int nw = std::max(W, std::min(need.first, work.r - work.l));
-                int nh = std::max(H, std::min(need.second, work.b - work.t));
-                if (nw != W || nh != H) {
-                    W = nw; H = nh;
-                    x = std::max(work.l, std::min(x, work.r - W));
-                    y = std::max(work.t, std::min(y, work.b - H));
-                    SetWindowPos(h, nullptr, x, y, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
+            // 与 Python 版一致：尺寸完全由用户拖动控制，加载时直接用恢复值，
+            // 不按内容自动贴合高度。
             apply_region(W, H);
             sync_topmost();
         }

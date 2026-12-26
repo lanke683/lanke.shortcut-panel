@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 using namespace sp;
@@ -41,7 +42,9 @@ public:
     }
 
     void on_initialized(const Json& params) override {
-        settings_ = params.find("settings") ? *params.find("settings") : Json::object();
+        {
+            std::lock_guard<std::mutex> lk(settings_mu_);
+            settings_ = params.find("settings") ? *params.find("settings") : Json::object();
         const Json* dd = params.find("dataDir");
         if (dd && dd->is_string() && !dd->str.empty()) {
             data_.data_dir = utf8_to_wide(dd->str);
@@ -49,14 +52,14 @@ public:
         }
         const Json* pd = params.find("pluginDir");
         if (pd && pd->is_string() && !pd->str.empty()) plugin_dir_ = utf8_to_wide(pd->str);
-        restore_style();
+            restore_style();   // 所有非 manifest 设置以本地 style.json 为唯一账本（调用时持 settings_mu_）
+        }
+        Json init_settings = snapshot_settings();
         cleanup_old_scripts(data_);
         Json d = data_.load_data();
         int cats = d.find("categories") && d["categories"].is_array() ? (int)d["categories"].arr.size() : 0;
         RpcHost::debug("[shortcut-panel] cpp initialized: categories=" + std::to_string(cats) +
                        " dataDir=" + wide_to_utf8(data_.data_dir));
-        const Json* de = settings_.find("dockEdge");
-        RpcHost::debug("[shortcut-panel] settings dockEdge=" + (de ? de->as_string() : "(none)"));
 
         LauncherCallbacks cbs;
         cbs.launch = [this](const Json& item) {
@@ -91,12 +94,7 @@ public:
         cbs.on_top_changed = [this](bool v) {
             Json s = Json::object();
             s["alwaysOnTop"] = Json::boolean(v);
-            host_->update_settings(s);
-        };
-        cbs.on_dock_changed = [this](bool v) {
-            Json s = Json::object();
-            s["dockEdge"] = Json::string(v ? "auto" : "off");
-            host_->update_settings(s);
+            publish_settings(s);
         };
         cbs.ui_command = [this](const std::string& cmd) {
             if (ui_) ui_->ui_command(cmd);
@@ -109,13 +107,17 @@ public:
             if (ui_) ui_->reload_ui();
         };
 
-        launcher_.reset(new Launcher(host_, &icons_, plugin_dir_, data_.data_dir, settings_, d, cbs));
+        launcher_.reset(new Launcher(host_, &icons_, plugin_dir_, data_.data_dir, init_settings, d, cbs));
         ui_.reset(new UiForms(host_, &data_, launcher_.get()));
-        ui_->set_settings(settings_);
+        ui_->set_settings(init_settings);
+        ui_->set_publish_settings([this](const Json& patch) { publish_settings(patch); });
         ui_->set_plugin_dir(plugin_dir_);
         initialized_ = true;
-        const Json* ao = settings_.find("autoOpen");
-        if (!ao || ao->as_bool(true)) launcher_->start();
+        // 与 Python 版一致：始终启动 launcher 线程，autoOpen=false 只隐藏窗口，
+        // 这样在 Win顺搜索「捷径面板」点打开时仍能把面板叫出来。
+        launcher_->start();
+        const Json* ao = init_settings.find("autoOpen");
+        if (ao && !json_bool(*ao, true)) launcher_->hide();
     }
 
     Json on_query(const Json& params) override {
@@ -143,10 +145,15 @@ public:
     }
 
     void on_settings_changed(const Json& params) override {
-        settings_ = params.find("settings") ? *params.find("settings") : Json::object();
-        restore_style();
-        if (ui_) ui_->set_settings(settings_);
-        if (launcher_) launcher_->apply_settings(settings_);
+        Json merged;
+        {
+            std::lock_guard<std::mutex> lk(settings_mu_);
+            settings_ = params.find("settings") ? *params.find("settings") : Json::object();
+            restore_style();   // 宿主回推可能带 ini 旧值，用本地账兜底，避免冲掉刚改的设置
+            merged = settings_;
+        }
+        if (ui_) ui_->set_settings(merged);
+        if (launcher_) launcher_->apply_settings(merged);
     }
 
     void on_show_settings() override {
@@ -166,11 +173,44 @@ public:
     void set_host(RpcHost* h) { host_ = h; }
 
 private:
+    // 所有设置统一走这一本账：先落本地 style.json，再同步面板/设置窗/右键菜单，
+    // 最后通知宿主（宿主只接受 plugin.json 声明的 autoOpen，其余键会被忽略）。
+    // 不依赖宿主 settingsChanged 回推，彻底消除各处显示与实际状态打架。
+    void publish_settings(const Json& patch) {
+        if (!patch.is_object()) return;
+        Json merged;
+        {
+            std::lock_guard<std::mutex> lk(settings_mu_);
+            for (const auto& kv : patch.obj) settings_[kv.first] = kv.second;
+            save_local_settings();   // 调用时持 settings_mu_
+            merged = settings_;
+        }
+        if (ui_) ui_->set_settings(merged);
+        if (launcher_) launcher_->apply_settings(merged);
+        host_->update_settings(patch);
+    }
+    Json snapshot_settings() const {
+        std::lock_guard<std::mutex> lk(settings_mu_);
+        return settings_;
+    }
+    // 本地设置账：保存所有非 manifest 设置项（样式 6 项 + 面板置顶 + 列数）。
+    // autoOpen 由 Win顺主菜单真管并会回推，不写进本地账。
+    static std::vector<const char*> local_setting_keys() {
+        return {"iconGap", "iconSize", "nameSize", "panelCorner",
+                "panelAlpha", "tileAlpha", "alwaysOnTop", "columns"};
+    }
     void restore_style() {
         Json local = data_.load_json(L"style.json");
         if (!local.is_object()) return;
-        static const char* KEYS[] = {"iconGap", "iconSize", "nameSize", "panelAlpha", "tileAlpha", "panelCorner"};
-        for (const char* k : KEYS) if (local.find(k)) settings_[k] = (*local.find(k));
+        for (const char* k : local_setting_keys())
+            if (local.find(k)) settings_[k] = (*local.find(k));
+    }
+    void save_local_settings() {
+        Json local = data_.load_json(L"style.json");
+        if (!local.is_object()) local = Json::object();
+        for (const char* k : local_setting_keys())
+            if (settings_.find(k)) local[k] = (*settings_.find(k));
+        data_.save_json(L"style.json", local);
     }
 
     Store data_;
@@ -179,6 +219,7 @@ private:
     std::wstring plugin_dir_;
     std::unique_ptr<Launcher> launcher_;
     std::unique_ptr<UiForms> ui_;
+    mutable std::mutex settings_mu_;
     Json settings_;
     bool initialized_ = false;
 };

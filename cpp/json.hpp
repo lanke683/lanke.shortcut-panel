@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 
 namespace sp {
 
@@ -256,7 +257,9 @@ struct Json {
                     while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
                 }
                 std::string num = s.substr(start, i - start);
-                return Json::number(strtod(num.c_str(), nullptr));
+                double d = strtod(num.c_str(), nullptr);
+                if (!std::isfinite(d)) { ok = false; return Json(); }
+                return Json::number(d);
             }
             ok = false;
             return Json();
@@ -272,5 +275,19 @@ struct Json {
         return p.ok ? j : Json();
     }
 };
+
+// 宿主设置可能以 JSON 布尔、数字或字符串（ini 读出的 "true"/"false"）传入，
+// 统一按显式否值判定，未识别时回退到 def。
+inline bool json_bool(const Json& j, bool def = true) {
+    if (j.is_bool()) return j.as_bool();
+    if (j.is_number()) return j.as_double() != 0;
+    if (j.is_string()) {
+        std::string s = j.str;
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (s == "1" || s == "true" || s == "yes" || s == "on") return true;
+        if (s == "0" || s == "false" || s == "no" || s == "off") return false;
+    }
+    return def;
+}
 
 } // namespace sp

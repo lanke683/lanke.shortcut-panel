@@ -12,6 +12,7 @@
 #include <atomic>
 #include <deque>
 #include <thread>
+#include <chrono>
 
 namespace sp {
 
@@ -93,7 +94,14 @@ public:
             }
         }
         std::unique_lock<std::mutex> lk(w->m);
-        w->cv.wait(lk, [&]() { return w->ready; });
+        // 宿主万一漏回这条 tool 应答，后台线程不能永久挂死；超时后清理等待项。
+        if (!w->cv.wait_for(lk, std::chrono::seconds(15), [&]() { return w->ready; })) {
+            lk.unlock();
+            std::lock_guard<std::mutex> lk2(wait_mutex_);
+            auto it = waiters_.find(id);
+            if (it != waiters_.end() && it->second == w) waiters_.erase(it);
+            return gone();
+        }
         return w->answer;
     }
 
@@ -108,7 +116,22 @@ public:
     Json ui_update(const std::string& id, const Json& options) {
         Json a = Json::object();
         a["id"] = Json::string(id);
-        if (options.is_object()) for (const auto& kv : options.obj) a[kv.first] = kv.second;
+        // 宿主的 ui_update 只认顶层窗口选项（patch/values/notice/body 等）；
+        // 写回输入框的值必须放在 values 里，否则宿主忽略、输入框数值不变。
+        static const char* TOP_KEYS[] = {
+            "patch", "values", "footer", "notice", "toolbar", "body",
+            "title", "subtitle", "collapsed", "alwaysOnTop", "focus", "activate"
+        };
+        Json vals = Json::object();
+        if (options.is_object()) {
+            for (const auto& kv : options.obj) {
+                bool top = false;
+                for (const char* k : TOP_KEYS) if (kv.first == k) { top = true; break; }
+                if (top) a[kv.first] = kv.second;
+                else vals[kv.first] = kv.second;
+            }
+        }
+        if (!vals.obj.empty()) a["values"] = vals;
         return tool("ui_update", a);
     }
     Json ui_close(const std::string& id) {

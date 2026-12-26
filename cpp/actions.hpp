@@ -28,11 +28,7 @@ inline std::string new_id(const char* prefix) {
 }
 
 inline bool as_bool(const Json& v) {
-    if (v.is_bool()) return v.as_bool();
-    if (!v.is_string()) return false;
-    std::string s = v.str;
-    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-    return s == "1" || s == "true" || s == "yes" || s == "on";
+    return json_bool(v, false);   // 布尔/数字/字符串统一判断，认不出的按 false
 }
 
 inline const Json* find_cat(const Json& data, const std::string& cid) {
@@ -239,7 +235,8 @@ inline void run_script_item(Store& store, const Json& item) {
     bool admin = item.find("admin") ? as_bool(item["admin"]) : false;
     std::wstring params = utf8_to_wide(item.find("params") ? item["params"].as_string() : "");
     int show = (stype == "CMD_H") ? SW_HIDE : SW_SHOWNORMAL;
-    std::wstring verb = (stype == "CMD_H") ? L"open" : (admin ? L"runas" : L"open");
+    // 「隐藏窗口」只决定显示方式，不覆盖「以管理员运行」的提权请求
+    std::wstring verb = admin ? L"runas" : L"open";
 
     if (stype == "CMD_K" || stype == "CMD_C" || stype == "CMD_H") {
         std::vector<std::wstring> lines;
@@ -312,11 +309,15 @@ inline void send_hotkey(const std::string& combo) {
         {L"ESC", VK_ESCAPE}, {L"ENTER", VK_RETURN}, {L"TAB", VK_TAB}, {L"SPACE", VK_SPACE},
         {L"BACKSPACE", VK_BACK}, {L"DELETE", VK_DELETE}, {L"INSERT", VK_INSERT},
         {L"HOME", VK_HOME}, {L"END", VK_END}, {L"PAGEUP", VK_PRIOR}, {L"PAGEDOWN", VK_NEXT},
+        {L"PGUP", VK_PRIOR}, {L"PGDN", VK_NEXT},
         {L"UP", VK_UP}, {L"DOWN", VK_DOWN}, {L"LEFT", VK_LEFT}, {L"RIGHT", VK_RIGHT},
         {L"F1", VK_F1}, {L"F2", VK_F2}, {L"F3", VK_F3}, {L"F4", VK_F4},
         {L"F5", VK_F5}, {L"F6", VK_F6}, {L"F7", VK_F7}, {L"F8", VK_F8},
         {L"F9", VK_F9}, {L"F10", VK_F10}, {L"F11", VK_F11}, {L"F12", VK_F12},
         {L"~", VK_OEM_3}, {L"`", VK_OEM_3},
+        {L",", VK_OEM_COMMA}, {L"-", VK_OEM_MINUS}, {L".", VK_OEM_PERIOD},
+        {L"/", VK_OEM_2}, {L";", VK_OEM_1}, {L"[", VK_OEM_4},
+        {L"\\", VK_OEM_5}, {L"]", VK_OEM_6},
     };
     std::wstring w = utf8_to_wide(combo);
     std::vector<BYTE> mods, keys;

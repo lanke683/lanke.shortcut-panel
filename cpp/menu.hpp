@@ -856,7 +856,6 @@ public:
                 make_item("\u63d2\u4ef6\u8bbe\u7f6e", 1020),
                 make_sep(),
                 make_item("\u7f6e\u9876", 1021, L_.topmost_),
-                make_item("\u8d34\u8fb9\u9690\u85cf", 1022, L_.dock_on_),
             };
             main.push_back(make_sub("\u8bbe\u7f6e", setting_children));
             main.push_back(make_sep());
@@ -927,20 +926,10 @@ public:
             if (h.ui_command) h.ui_command("open_settings");
         } else if (cmd == 1021) {
             L_.toggle_top_from_ui();
-        } else if (cmd == 1022) {
-            bool v = !L_.dock_on_;
-            L_.set_dock(v);
-            if (!v && L_.mode_ == "docked") L_.leave_dock();
-            if (h.on_dock_changed) h.on_dock_changed(v);
         } else if (cmd == 1) {
             if (h.ui_command) h.ui_command("newitem");
         } else if (cmd == 3) {
             L_.toggle_top_from_ui();
-        } else if (cmd == 4) {
-            bool v = !L_.dock_on_;
-            L_.set_dock(v);
-            if (!v && L_.mode_ == "docked") L_.leave_dock();
-            if (h.on_dock_changed) h.on_dock_changed(v);
         } else if (cmd == 7) {
             if (h.ui_command) h.ui_command("open_settings");
         } else if (cmd == 5) {
@@ -963,7 +952,6 @@ public:
             std::vector<MenuItem> sc = {
                 make_item("\u63d2\u4ef6\u8bbe\u7f6e", 1020), make_sep(),
                 make_item("\u7f6e\u9876", 1021, L_.topmost_),
-                make_item("\u8d34\u8fb9\u9690\u85cf", 1022, L_.dock_on_),
             };
             items.push_back(make_sub("\u8bbe\u7f6e", sc));
             items.push_back(make_sep());

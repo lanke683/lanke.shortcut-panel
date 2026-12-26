@@ -3,7 +3,7 @@
   "manifest": 1,
   "id": "lanke.shortcut-panel",
   "name": {"zh": "捷径面板", "en": "Shortcut Panel"},
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "可贴边隐藏的悬浮图标面板：拖到屏幕边缘自动吸附收起，鼠标靠近滑出；单击打开程序/文件/文件夹/网址，拖入文件即成磁贴，右键可运行命令或脚本、添加网址搜索与收藏夹。随 Win顺 启动。",
   "license": "MIT",
   "author": "lanke683",
@@ -16,29 +16,11 @@
   "settingsWindow": true,
   "settings": [
     {
-      "key": "alwaysOnTop",
-      "type": "bool",
-      "title": {"zh": "面板置顶", "en": "Keep panel on top"},
-      "hint": {"zh": "默认开启，显示在其他普通窗口上方；关闭后普通窗口可盖住面板", "en": "On by default; keep the panel above normal windows"},
-      "default": true
-    },
-    {
       "key": "autoOpen",
       "type": "bool",
       "title": {"zh": "随 Win顺 启动自动打开", "en": "Open panel on WinShun start"},
       "hint": {"zh": "关闭后需搜索「捷径」手动打开", "en": "If off, search '捷径' to open manually"},
       "default": true
-    },
-    {
-      "key": "dockEdge",
-      "type": "choice",
-      "title": {"zh": "贴边隐藏", "en": "Dock & auto-hide"},
-      "hint": {"zh": "开启时把面板拖到上下左右任意边缘松手即吸附隐藏，鼠标靠近边缘滑出；关闭则始终自由浮动", "en": "Drop near any screen edge to dock & hide; hover the edge to slide out"},
-      "default": "auto",
-      "options": [
-        {"value": "auto", "title": {"zh": "开启（拖到哪边贴哪边）", "en": "On (dock to any edge)"}},
-        {"value": "off", "title": {"zh": "关闭（自由浮动）", "en": "Off (always floating)"}}
-      ]
     }
   ],
   "commands": [

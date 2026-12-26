@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -213,9 +214,12 @@ public:
         std::string typ = event.find("type") ? event["type"].as_string() : "";
         std::string cid = event.find("id") ? event["id"].as_string() : "";
         Json values = event.find("values") ? *event.find("values") : Json::object();
-        if (settings_values_.find(cid) != settings_values_.end()) {
-            const Json* raw = event.find("value");
-            settings_values_[cid] = raw ? (raw->is_string() ? raw->str : raw->stringify()) : ui_str(values, cid);
+        {
+            std::lock_guard<std::mutex> lk(settings_values_mutex_);
+            if (settings_values_.find(cid) != settings_values_.end()) {
+                const Json* raw = event.find("value");
+                settings_values_[cid] = raw ? (raw->is_string() ? raw->str : raw->stringify()) : ui_str(values, cid);
+            }
         }
         if (typ == "submit" && (cid == "sb_q" || (values.is_object() && values.find("sb_q")))) {
             Json vv = values.is_object() ? values : Json::object();
@@ -278,6 +282,7 @@ public:
             if (cid == UI_SETTINGS && launcher_) {
                 launcher_->set_settings_open(false);
                 revert_preview();
+                std::lock_guard<std::mutex> lk(settings_values_mutex_);
                 settings_values_.clear();
             }
             if (cid == UI_FORM) {
@@ -314,10 +319,6 @@ public:
         if (cmd == "refresh") { reload_ui(); return; }
         if (cmd == "open_settings") { open_settings_ui(); return; }
         if (cmd == "open_manage") { open_manage(); return; }
-        if (cmd == "on_dock_changed") {
-            // Dock toggles are handled by LauncherCallbacks::on_dock_changed in main.cpp.
-            return;
-        }
         if (cmd == "newitem") {
             open_item_form("newitem", target_cat(), Json());
             return;
@@ -532,29 +533,29 @@ public:
     }
 
     void open_settings_ui() {
+        std::lock_guard<std::mutex> lk(settings_values_mutex_);
         Json s = current_settings();
         settings_values_.clear();
-        settings_values_["s_gap"] = std::to_string(setting_int(s, "iconGap", 44, 42, 160));
-        settings_values_["s_icon"] = std::to_string(setting_int(s, "iconSize", 40, 16, 96));
-        settings_values_["s_name"] = std::to_string(setting_int(s, "nameSize", 15, 9, 32));
-        settings_values_["s_corner"] = std::to_string(setting_int(s, "panelCorner", 40, 4, 160));
-        settings_values_["s_alpha"] = std::to_string(alpha_pct(s, "panelAlpha", 92));
+        settings_values_["s_gap"] = std::to_string(setting_int(s, "iconGap", 42, 42, 160));
+        settings_values_["s_icon"] = std::to_string(setting_int(s, "iconSize", 46, 16, 96));
+        settings_values_["s_name"] = std::to_string(setting_int(s, "nameSize", 25, 9, 32));
+        settings_values_["s_corner"] = std::to_string(setting_int(s, "panelCorner", 22, 4, 160));
+        settings_values_["s_alpha"] = std::to_string(alpha_pct(s, "panelAlpha", 75));
         settings_values_["s_tilealpha"] = std::to_string(alpha_pct(s, "tileAlpha", 92));
-        const Json* ao = s.is_object() ? s.find("alwaysOnTop") : nullptr;
-        settings_values_["s_top"] = (!ao || as_bool(*ao)) ? "1" : "0";   // 默认置顶
-        settings_values_["s_dock"] = (s.is_object() && s.find("dockEdge") && s["dockEdge"].is_string()) ? s["dockEdge"].str : "auto";
+        // 以面板实时置顶状态为准：右键「置顶」切换后立即生效，
+        // 不依赖宿主 settingsChanged 回推的 settings_ 快照，避免两处显示不同步。
+        settings_values_["s_top"] = (launcher_ && launcher_->is_topmost()) ? "1" : "0";
         Json body = node("column"); body["spacing"] = Json::number(14); body["children"] = jarr();
         Json banner = node("banner"); banner["tone"] = Json::string("info");
         banner["title"] = Json::string("\xe6\x8f\x92\xe4\xbb\xb6\xe8\xae\xbe\xe7\xbd\xae");
         banner["text"] = Json::string("\xe8\xb0\x83\xe6\x95\xb4\xe5\x90\xaf\xe5\x8a\xa8\xe5\x99\xa8\xe7\x9a\x84\xe5\xa4\x96\xe8\xa7\x82\xe4\xb8\x8e\xe8\xb4\xb4\xe8\xbe\xb9\xe8\xa1\x8c\xe4\xb8\xba\xef\xbc\x8c\xe4\xbf\x9d\xe5\xad\x98\xe5\x90\x8e\xe7\xab\x8b\xe5\x8d\xb3\xe7\x94\x9f\xe6\x95\x88\xe3\x80\x82");
         body["children"].push(banner);
-        body["children"].push(stepper_node("s_gap", "\xe5\x9b\xbe\xe6\xa0\x87\xe5\xae\xbd\xe5\xba\xa6", setting_int(s, "iconGap", 44, 42, 160)));
-        body["children"].push(stepper_node("s_icon", "\xe5\x9b\xbe\xe6\xa0\x87\xe9\xab\x98\xe5\xba\xa6", setting_int(s, "iconSize", 40, 16, 96)));
-        body["children"].push(stepper_node("s_name", "\xe5\xad\x97\xe4\xbd\x93\xe5\xa4\xa7\xe5\xb0\x8f", setting_int(s, "nameSize", 15, 9, 32)));
-        body["children"].push(stepper_node("s_corner", "\xe9\x9d\xa2\xe6\x9d\xbf\xe5\x9c\x86\xe8\xa7\x92", setting_int(s, "panelCorner", 40, 4, 160)));
+        body["children"].push(stepper_node("s_gap", "\xe5\x9b\xbe\xe6\xa0\x87\xe5\xae\xbd\xe5\xba\xa6", setting_int(s, "iconGap", 42, 42, 160)));
+        body["children"].push(stepper_node("s_icon", "\xe5\x9b\xbe\xe6\xa0\x87\xe9\xab\x98\xe5\xba\xa6", setting_int(s, "iconSize", 46, 16, 96)));
+        body["children"].push(stepper_node("s_name", "\xe5\xad\x97\xe4\xbd\x93\xe5\xa4\xa7\xe5\xb0\x8f", setting_int(s, "nameSize", 25, 9, 32)));
+        body["children"].push(stepper_node("s_corner", "\xe9\x9d\xa2\xe6\x9d\xbf\xe5\x9c\x86\xe8\xa7\x92", setting_int(s, "panelCorner", 22, 4, 160)));
         body["children"].push(setting_row("\xe9\x9d\xa2\xe6\x9d\xbf\xe7\xbd\xae\xe9\xa1\xb6", choice_node("s_top", settings_values_["s_top"], {{"0", "\xe5\x85\xb3\xe9\x97\xad"}, {"1", "\xe5\xbc\x80\xe5\x90\xaf"}})));
-        body["children"].push(setting_row("\xe8\xb4\xb4\xe8\xbe\xb9\xe9\x9a\x90\xe8\x97\x8f", choice_node("s_dock", settings_values_["s_dock"], {{"auto", "\xe5\xbc\x80\xe5\x90\xaf\xef\xbc\x88\xe6\x8b\x96\xe5\x88\xb0\xe5\x93\xaa\xe8\xbe\xb9\xe8\xb4\xb4\xe5\x93\xaa\xe8\xbe\xb9\xef\xbc\x89"}, {"off", "\xe5\x85\xb3\xe9\x97\xad\xef\xbc\x88\xe8\x87\xaa\xe7\x94\xb1\xe6\xb5\xae\xe5\x8a\xa8\xef\xbc\x89"}})));
-        body["children"].push(slider_node("s_alpha", "\xe9\x9d\xa2\xe6\x9d\xbf\xe9\x80\x8f\xe6\x98\x8e\xe5\xba\xa6", alpha_pct(s, "panelAlpha", 92), 0, 100, "%"));
+        body["children"].push(slider_node("s_alpha", "\xe9\x9d\xa2\xe6\x9d\xbf\xe9\x80\x8f\xe6\x98\x8e\xe5\xba\xa6", alpha_pct(s, "panelAlpha", 75), 0, 100, "%"));
         body["children"].push(slider_node("s_tilealpha", "\xe7\xa3\x81\xe8\xb4\xb4\xe8\x83\x8c\xe6\x99\xaf\xe9\x80\x8f\xe6\x98\x8e\xe5\xba\xa6", alpha_pct(s, "tileAlpha", 92), 0, 100, "%"));
         Json a = jobj();
         a["id"] = Json::string(UI_SETTINGS);
@@ -567,8 +568,19 @@ public:
             button_node("", "\xe5\x8f\x96\xe6\xb6\x88", "subtle", true),
         });
         a["footer"] = footer;
-        host_->tool("ui_open", a);
         if (launcher_) launcher_->set_settings_open(true);
+        host_->tool("ui_open", a);
+        // 宿主首次 ui_open 偶尔未把 alwaysOnTop / 图钉应用到位；窗口建好后补一次
+        // 与点加减同构的 ui_update 刷新，确保置顶标记和层级第一次就生效。
+        Json refresh = Json::object();
+        for (const auto& kv : settings_values_) refresh[kv.first] = Json::string(kv.second);
+        refresh["alwaysOnTop"] = Json::boolean(true);
+        refresh["activate"] = Json::boolean(true);
+        std::thread([this, refresh]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(160));
+            if (launcher_ && !launcher_->is_settings_open()) return;
+            host_->ui_update(UI_SETTINGS, refresh);
+        }).detach();
     }
 
     void open_manage() {
@@ -672,24 +684,19 @@ public:
     }
 
     void add_shortcut(const std::string& cat_id = "") {
-        // Record a key combo in a small topmost Win32 dialog, then append a hotkey tile.
-        HWND hwnd = create_record_dialog();
-        if (!hwnd) return;
-        MSG msg;
-        std::wstring combo;
-        bool done = false;
-        DWORD start = GetTickCount();
-        while (!done && GetTickCount() - start < 15000) {
-            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_KEYDOWN) {
-                    combo = combo_from_key(msg.wParam);
-                    if (!combo.empty() && !is_modifier(msg.wParam)) done = true;
-                } else if (msg.message == WM_QUIT) break;
-                DispatchMessageW(&msg);
-            } else Sleep(10);
-        }
-        DestroyWindow(hwnd);
+        // 录制在独立线程运行：不阻塞 RPC serve 线程，且用全局 GetAsyncKeyState
+        // 边沿检测，不依赖录制窗口的键盘焦点。
+        std::thread([this, cat_id]() { record_shortcut_thread(cat_id); }).detach();
+    }
+
+    void record_shortcut_thread(const std::string& cat_id) {
+        static std::atomic<bool> busy{false};
+        if (busy.exchange(true)) return;
+        struct BusyGuard { std::atomic<bool>& b; ~BusyGuard() { b = false; } } guard{busy};
+
+        std::wstring combo = record_hotkey_combo();
         if (combo.empty()) return;
+
         Json it = jobj();
         it["name"] = Json::string(wide_to_utf8(combo));
         it["kind"] = Json::string("hotkey");
@@ -698,6 +705,58 @@ public:
         append_items(*store_, {it}, cat_id);
         reload_ui();
         notice("\xe5\xb7\xb2\xe6\xb7\xbb\xe5\x8a\xa0\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae\xe7\xa3\x81\xe8\xb4\xb4\xef\xbc\x9a" + wide_to_utf8(combo));
+    }
+
+    static std::wstring record_hotkey_combo() {
+        HotkeyRecState st;
+        HDC dc = GetDC(nullptr);
+        int sys_dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+        if (dc) ReleaseDC(nullptr, dc);
+        st.scale = sys_dpi > 0 ? sys_dpi / 96.0 : 1.0;
+        int W = (int)std::lround(360 * st.scale), H = (int)std::lround(150 * st.scale);
+        Rect mon, work;
+        int x = 100, y = 100;
+        if (work_area_point(0, 0, mon, work)) {
+            x = (work.l + work.r - W) / 2;
+            y = (work.t + work.b - H) / 2;
+        }
+        st.deadline = GetTickCount() + 15000;
+        st.scan_vks = hotkey_scan_vks();
+        for (int vk : st.scan_vks) st.prev.push_back(hotkey_down(vk) ? 1 : 0);
+
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = &HotkeyRecState::wndproc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.lpszClassName = L"LankeRecordHotkeyWin";
+        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return L"";
+
+        HWND hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            wc.lpszClassName, utf8_to_wide("\xe5\xbd\x95\xe5\x88\xb6\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae").c_str(),
+            WS_POPUP, x, y, W, H, nullptr, nullptr, wc.hInstance, &st);
+        if (!hwnd) return L"";
+        st.hwnd = hwnd;
+        int r = std::max(4, (int)std::lround(10 * st.scale));
+        HRGN hrgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, r, r);
+        if (hrgn) { SetWindowRgn(hwnd, hrgn, TRUE); DeleteObject(hrgn); }
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        st.font_title = CreateFontW(-(int)std::lround(13 * st.scale), 0, 0, 0, 400, 0, 0, 0,
+            DEFAULT_CHARSET, 0, 0, 0, 0, L"Microsoft YaHei UI");
+        st.font_big = CreateFontW(-(int)std::lround(26 * st.scale), 0, 0, 0, 600, 0, 0, 0,
+            DEFAULT_CHARSET, 0, 0, 0, 0, L"Microsoft YaHei UI");
+        ShowWindow(hwnd, SW_SHOW);
+        SetTimer(hwnd, 1, 30, nullptr);
+
+        MSG msg;
+        while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_QUIT) break;
+            DispatchMessageW(&msg);
+        }
+        KillTimer(hwnd, 1);
+        DestroyWindow(hwnd);
+        if (st.font_title) DeleteObject(st.font_title);
+        if (st.font_big) DeleteObject(st.font_big);
+        return st.combo;
     }
 
     void drop_files(const std::vector<std::wstring>& paths) {
@@ -751,17 +810,44 @@ public:
         notice("\xe5\xb7\xb2\xe6\x8b\x96\xe5\x85\xa5 " + std::to_string(fields.size()) + " \xe9\xa1\xb9");
     }
 
-    Json current_settings() const { return settings_; }
-    void set_settings(const Json& s) { settings_ = s; }
+    Json current_settings() const {
+        std::lock_guard<std::mutex> lk(settings_mu_);
+        return settings_;
+    }
+    void set_settings(const Json& s) {
+        {
+            std::lock_guard<std::mutex> lk(settings_mu_);
+            settings_ = s;
+        }
+        // 设置窗已经打开时，右键「置顶」等外部改动要立刻推到窗口上，
+        // 否则窗口还停在打开那一刻的旧值，点「保存」会把旧值写回去。
+        Json u = Json::object();
+        bool push = false;
+        if (launcher_ && launcher_->is_settings_open()) {
+            std::lock_guard<std::mutex> lk(settings_values_mutex_);
+            std::string want_top = launcher_->is_topmost() ? "1" : "0";
+            auto it = settings_values_.find("s_top");
+            if (it != settings_values_.end() && it->second != want_top) {
+                it->second = want_top;
+                u["s_top"] = Json::string(want_top);
+                push = true;
+            }
+        }
+        if (push) host_->ui_update(UI_SETTINGS, u);
+    }
+    void set_publish_settings(std::function<void(const Json&)> fn) { publish_settings_ = std::move(fn); }
     void set_plugin_dir(const std::wstring& d) { plugin_dir_ = d; }
 
 private:
     RpcHost* host_;
     Store* store_;
     Launcher* launcher_;
+    mutable std::mutex settings_mu_;
     Json settings_;
+    std::function<void(const Json&)> publish_settings_;
     std::wstring plugin_dir_;
     std::map<std::string, Json> form_state_;
+    std::mutex settings_values_mutex_;
     std::map<std::string, std::string> settings_values_;
     // 宿主 click 的 values 快照可能不带 ui_update 的新值；选择器/文件框在后台线程
     // 写好表单后，用这份缓存兜底，保证点「保存」时落盘的是刚选的图标/路径。
@@ -779,21 +865,23 @@ private:
 
     void preview_setting(const std::string& id, int val) {
         if (!launcher_) return;
-        if (id == "s_gap") launcher_->set_style(val, setting_int(settings_, "iconSize", 40, 16, 96), setting_int(settings_, "nameSize", 15, 9, 32));
-        else if (id == "s_icon") launcher_->set_style(setting_int(settings_, "iconGap", 44, 42, 160), val, setting_int(settings_, "nameSize", 15, 9, 32));
-        else if (id == "s_name") launcher_->set_style(setting_int(settings_, "iconGap", 44, 42, 160), setting_int(settings_, "iconSize", 40, 16, 96), val);
+        Json s = current_settings();
+        if (id == "s_gap") launcher_->set_style(val, setting_int(s, "iconSize", 46, 16, 96), setting_int(s, "nameSize", 25, 9, 32));
+        else if (id == "s_icon") launcher_->set_style(setting_int(s, "iconGap", 42, 42, 160), val, setting_int(s, "nameSize", 25, 9, 32));
+        else if (id == "s_name") launcher_->set_style(setting_int(s, "iconGap", 42, 42, 160), setting_int(s, "iconSize", 46, 16, 96), val);
         else if (id == "s_tilealpha") launcher_->set_tile_alpha(val);
         else if (id == "s_corner") launcher_->set_corner(val);
         else if (id == "s_alpha") launcher_->set_alpha((double)val);
     }
     void revert_preview() {
         if (!launcher_) return;
-        launcher_->set_style(setting_int(settings_, "iconGap", 44, 42, 160),
-                             setting_int(settings_, "iconSize", 40, 16, 96),
-                             setting_int(settings_, "nameSize", 15, 9, 32));
-        launcher_->set_alpha((double)alpha_pct(settings_, "panelAlpha", 92));
-        launcher_->set_tile_alpha(alpha_pct(settings_, "tileAlpha", 92));
-        launcher_->set_corner(setting_int(settings_, "panelCorner", 40, 4, 160));
+        Json s = current_settings();
+        launcher_->set_style(setting_int(s, "iconGap", 42, 42, 160),
+                             setting_int(s, "iconSize", 46, 16, 96),
+                             setting_int(s, "nameSize", 25, 9, 32));
+        launcher_->set_alpha((double)alpha_pct(s, "panelAlpha", 75));
+        launcher_->set_tile_alpha(alpha_pct(s, "tileAlpha", 92));
+        launcher_->set_corner(setting_int(s, "panelCorner", 22, 4, 160));
     }
 
     void handle_click(const std::string& cid, const Json& values) {
@@ -807,16 +895,23 @@ private:
             if (it != STEPPERS.end()) {
                 int step = (base == "s_name") ? 1 : 3;
                 int cur = 0;
-                auto sv = settings_values_.find(base);
-                if (sv != settings_values_.end()) { try { cur = std::stoi(sv->second); } catch (...) {} }
-                else cur = ui_int(values, base, 0);
-                if (cur <= 0) cur = (base == "s_gap") ? setting_int(settings_, "iconGap", 44, 42, 160)
-                                 : (base == "s_icon") ? setting_int(settings_, "iconSize", 40, 16, 96)
-                                 : (base == "s_corner") ? setting_int(settings_, "panelCorner", 40, 4, 160)
-                                 : setting_int(settings_, "nameSize", 15, 9, 32);
+                {
+                    std::lock_guard<std::mutex> lk(settings_values_mutex_);
+                    auto sv = settings_values_.find(base);
+                    if (sv != settings_values_.end()) { try { cur = std::stoi(sv->second); } catch (...) {} }
+                }
+                if (cur == 0) cur = ui_int(values, base, 0);
+                Json s = current_settings();
+                if (cur <= 0) cur = (base == "s_gap") ? setting_int(s, "iconGap", 42, 42, 160)
+                                 : (base == "s_icon") ? setting_int(s, "iconSize", 46, 16, 96)
+                                 : (base == "s_corner") ? setting_int(s, "panelCorner", 22, 4, 160)
+                                 : setting_int(s, "nameSize", 25, 9, 32);
                 cur += (cid.substr(cid.size() - 4) == "_inc") ? step : -step;
                 cur = std::max(it->second.first, std::min(it->second.second, cur));
-                settings_values_[base] = std::to_string(cur);
+                {
+                    std::lock_guard<std::mutex> lk(settings_values_mutex_);
+                    settings_values_[base] = std::to_string(cur);
+                }
                 Json u = jobj(); u[base] = Json::string(std::to_string(cur));
                 host_->ui_update(UI_SETTINGS, u);
                 preview_setting(base, cur);
@@ -825,7 +920,10 @@ private:
         }
         if (cid == "settings_save") {
             Json merged = values.is_object() ? values : Json::object();
-            for (const auto& kv : settings_values_) merged[kv.first] = Json::string(kv.second);
+            {
+                std::lock_guard<std::mutex> lk(settings_values_mutex_);
+                for (const auto& kv : settings_values_) merged[kv.first] = Json::string(kv.second);
+            }
             save_settings_ui(merged);
             return;
         }
@@ -974,12 +1072,13 @@ private:
     }
 
     void save_settings_ui(const Json& values) {
-        int gap = std::max(42, std::min(160, ui_int(values, "s_gap", setting_int(settings_, "iconGap", 44, 42, 160))));
-        int icon = std::max(16, std::min(96, ui_int(values, "s_icon", setting_int(settings_, "iconSize", 40, 16, 96))));
-        int name = std::max(9, std::min(32, ui_int(values, "s_name", setting_int(settings_, "nameSize", 15, 9, 32))));
-        int alpha = std::max(0, std::min(100, ui_int(values, "s_alpha", alpha_pct(settings_, "panelAlpha", 92))));
-        int tilealpha = std::max(0, std::min(100, ui_int(values, "s_tilealpha", alpha_pct(settings_, "tileAlpha", 92))));
-        int corner = std::max(4, std::min(160, ui_int(values, "s_corner", setting_int(settings_, "panelCorner", 40, 4, 160))));
+        Json s = current_settings();
+        int gap = std::max(42, std::min(160, ui_int(values, "s_gap", setting_int(s, "iconGap", 42, 42, 160))));
+        int icon = std::max(16, std::min(96, ui_int(values, "s_icon", setting_int(s, "iconSize", 46, 16, 96))));
+        int name = std::max(9, std::min(32, ui_int(values, "s_name", setting_int(s, "nameSize", 25, 9, 32))));
+        int alpha = std::max(0, std::min(100, ui_int(values, "s_alpha", alpha_pct(s, "panelAlpha", 75))));
+        int tilealpha = std::max(0, std::min(100, ui_int(values, "s_tilealpha", alpha_pct(s, "tileAlpha", 92))));
+        int corner = std::max(4, std::min(160, ui_int(values, "s_corner", setting_int(s, "panelCorner", 22, 4, 160))));
         Json style = jobj();
         style["iconGap"] = Json::number(gap);
         style["iconSize"] = Json::number(icon);
@@ -987,16 +1086,17 @@ private:
         style["panelAlpha"] = Json::number(alpha);
         style["tileAlpha"] = Json::number(tilealpha);
         style["panelCorner"] = Json::number(corner);
-        Json local = store_->load_json(L"style.json");
-        if (!local.is_object()) local = jobj();
-        for (const auto& kv : style.obj) local[kv.first] = kv.second;
-        store_->save_json(L"style.json", local);
+        std::string top_fallback;
+        {
+            std::lock_guard<std::mutex> lk(settings_values_mutex_);
+            top_fallback = settings_values_.count("s_top") ? settings_values_["s_top"] : "1";
+        }
         Json upd = style;
-        upd["alwaysOnTop"] = Json::boolean(ui_str(values, "s_top", "1") == "1");
-        std::string cur_dock = (settings_.is_object() && settings_.find("dockEdge"))
-                                   ? settings_["dockEdge"].as_string() : "auto";
-        upd["dockEdge"] = Json::string(ui_str(values, "s_dock", cur_dock));
-        host_->update_settings(upd);
+        // s_top 始终以 settings_values_ 为准：外部右键切换会实时刷新它，
+        // 宿主 click 的 values 快照可能仍带着打开窗口那一刻的旧值。
+        upd["alwaysOnTop"] = Json::boolean(top_fallback == "1");
+        if (publish_settings_) publish_settings_(upd);
+        else host_->update_settings(upd);
         host_->ui_close(UI_SETTINGS);
         if (launcher_) launcher_->set_settings_open(false);
     }
@@ -1186,43 +1286,146 @@ private:
         host_->tool("ui_open", a);
     }
 
-    static bool is_modifier(WPARAM vk) {
-        return vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN;
+    // ---------------- 快捷键录制（全局按键边沿检测，不依赖窗口焦点） ----------------
+    static bool hotkey_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    static std::vector<int> hotkey_scan_vks() {
+        std::vector<int> v;
+        for (int k = 0x41; k <= 0x5A; ++k) v.push_back(k);
+        for (int k = 0x30; k <= 0x39; ++k) v.push_back(k);
+        for (int k = 0x70; k <= 0x7B; ++k) v.push_back(k);
+        const int extra[] = {VK_RETURN, VK_TAB, 0x20, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+                             0x08, 0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22,
+                             0xBC, 0xBD, 0xBE, 0xBF, 0xBA, 0xDB, 0xDC, 0xDD, 0xC0};
+        for (int k : extra) v.push_back(k);
+        return v;
     }
-    static std::wstring combo_from_key(WPARAM vk) {
+    static std::wstring hotkey_mod_prefix() {
         std::wstring s;
-        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) s += L"Ctrl+";
-        if (GetAsyncKeyState(VK_MENU) & 0x8000) s += L"Alt+";
-        if (GetAsyncKeyState(VK_SHIFT) & 0x8000) s += L"Shift+";
-        if (GetAsyncKeyState(VK_LWIN) & 0x8000) s += L"Win+";
-        if (vk >= VK_F1 && vk <= VK_F12) { s += L"F" + std::to_wstring(vk - VK_F1 + 1); return s; }
-        WCHAR name[32];
-        if (GetKeyNameTextW(MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC) << 16, name, 32) > 0) {
-            std::wstring k(name);
-            for (auto& c : k) c = (WCHAR)towupper(c);
-            s += k;
-        } else if (vk >= L'A' && vk <= L'Z') s += (wchar_t)vk;
+        if (hotkey_down(VK_CONTROL)) s += L"Ctrl+";
+        if (hotkey_down(VK_MENU)) s += L"Alt+";
+        if (hotkey_down(VK_SHIFT)) s += L"Shift+";
+        if (hotkey_down(VK_LWIN) || hotkey_down(VK_RWIN)) s += L"Win+";
         return s;
     }
-    static HWND create_record_dialog() {
-        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
-        wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
-            if (msg == WM_PAINT) {
-                PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
-                RECT rc; GetClientRect(hwnd, &rc);
-                DrawTextW(dc, L"请按下组合键（最多 15 秒）", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                EndPaint(hwnd, &ps); return 0;
-            }
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        };
-        wc.lpszClassName = L"SP_HOTKEY_REC_CPP";
-        wc.hCursor = LoadCursorW((HINSTANCE)nullptr, MAKEINTRESOURCEW(32512));
-        RegisterClassW(&wc);
-        HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
-            L"录制快捷键", WS_POPUP | WS_VISIBLE | WS_BORDER,
-            360, 260, 420, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-        return h;
+    static std::wstring hotkey_key_name(int vk) {
+        if (vk >= 0x41 && vk <= 0x5A) return std::wstring(1, (wchar_t)vk);
+        if (vk >= 0x30 && vk <= 0x39) return std::wstring(1, (wchar_t)vk);
+        if (vk >= 0x70 && vk <= 0x7B) return L"F" + std::to_wstring(vk - 0x70 + 1);
+        switch (vk) {
+            case VK_RETURN: return L"Enter";
+            case VK_TAB: return L"Tab";
+            case 0x20: return L"Space";
+            case VK_LEFT: return L"Left";
+            case VK_UP: return L"Up";
+            case VK_RIGHT: return L"Right";
+            case VK_DOWN: return L"Down";
+            case 0x08: return L"Backspace";
+            case 0x2E: return L"Delete";
+            case 0x2D: return L"Insert";
+            case 0x24: return L"Home";
+            case 0x23: return L"End";
+            case 0x21: return L"PgUp";
+            case 0x22: return L"PgDn";
+            case 0xBC: return L",";
+            case 0xBD: return L"-";
+            case 0xBE: return L".";
+            case 0xBF: return L"/";
+            case 0xBA: return L";";
+            case 0xDB: return L"[";
+            case 0xDC: return L"\\";
+            case 0xDD: return L"]";
+            case 0xC0: return L"`";
+            default: return L"";
+        }
     }
+
+    struct HotkeyRecState {
+        HWND hwnd = nullptr;
+        std::wstring combo, preview;
+        DWORD deadline = 0, lock_at = 0;
+        bool done = false;
+        double scale = 1.0;
+        HFONT font_title = nullptr, font_big = nullptr;
+        std::vector<int> scan_vks, prev;
+
+        static HotkeyRecState* from(HWND h) {
+            return reinterpret_cast<HotkeyRecState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        }
+        static void finish(HWND h, const std::wstring& result) {
+            HotkeyRecState* st = from(h);
+            if (!st || st->done) return;
+            st->done = true;
+            st->combo = result;
+            ShowWindow(h, SW_HIDE);
+            PostQuitMessage(0);
+        }
+        static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+            if (msg == WM_NCCREATE) {
+                SetWindowLongPtrW(h, GWLP_USERDATA,
+                    (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            HotkeyRecState* st = from(h);
+            if (!st) return DefWindowProcW(h, msg, wp, lp);
+            if (msg == WM_ERASEBKGND) return 1;
+            if (msg == WM_PAINT) {
+                PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+                RECT rc; GetClientRect(h, &rc);
+                int W = rc.right, H = rc.bottom;
+                HBRUSH br = CreateSolidBrush(C_BG);
+                FillRect(dc, &rc, br);
+                DeleteObject(br);
+                SetBkMode(dc, TRANSPARENT);
+                HFONT old = (HFONT)SelectObject(dc, st->font_title);
+                SetTextColor(dc, C_SUB);
+                RECT r = { 0, (int)std::lround(12 * st->scale), W, (int)std::lround(40 * st->scale) };
+                DrawTextW(dc, utf8_to_wide("\xe5\xbd\x95\xe5\x88\xb6\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae").c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                bool locked = !st->combo.empty();
+                std::wstring shown = locked ? st->combo
+                    : (st->preview.empty() ? utf8_to_wide("\xe8\xaf\xb7\xe6\x8c\x89\xe4\xb8\x8b\xe7\xbb\x84\xe5\x90\x88\xe9\x94\xae\xe2\x80\xa6") : st->preview);
+                SelectObject(dc, locked ? st->font_big : st->font_title);
+                SetTextColor(dc, locked ? C_ICON : C_TEXT);
+                r = { (int)std::lround(12 * st->scale), (int)std::lround(46 * st->scale),
+                      W - (int)std::lround(12 * st->scale), (int)std::lround(100 * st->scale) };
+                DrawTextW(dc, shown.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, st->font_title);
+                SetTextColor(dc, C_SUB);
+                r = { 0, H - (int)std::lround(34 * st->scale), W, H - (int)std::lround(10 * st->scale) };
+                std::wstring tip = locked ? utf8_to_wide("\xe6\x9d\xbe\xe5\xbc\x80\xe6\x8c\x89\xe9\x94\xae\xe5\x90\x8e\xe8\x87\xaa\xe5\x8a\xa8\xe6\xb7\xbb\xe5\x8a\xa0")
+                                          : utf8_to_wide("Esc / \xe7\x82\xb9\xe6\xad\xa4\xe7\xaa\x97\xe5\x8f\xa3\xe5\x8f\x96\xe6\xb6\x88");
+                DrawTextW(dc, tip.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, old);
+                EndPaint(h, &ps); return 0;
+            }
+            if (msg == WM_TIMER) {
+                DWORD now = GetTickCount();
+                if (now >= st->deadline || hotkey_down(VK_ESCAPE)) { finish(h, L""); return 0; }
+                if (!st->combo.empty()) {
+                    if (now - st->lock_at >= 900) finish(h, st->combo);
+                    return 0;
+                }
+                std::wstring mods = hotkey_mod_prefix();
+                if (mods != st->preview) { st->preview = mods; InvalidateRect(h, nullptr, TRUE); }
+                for (size_t i = 0; i < st->scan_vks.size(); ++i) {
+                    int vk = st->scan_vks[i];
+                    int now_down = hotkey_down(vk) ? 1 : 0;
+                    if (now_down && !st->prev[i]) {
+                        std::wstring name = hotkey_key_name(vk);
+                        if (!name.empty()) {
+                            st->combo = mods + name;
+                            st->lock_at = now;
+                            InvalidateRect(h, nullptr, TRUE);
+                            break;
+                        }
+                    }
+                    st->prev[i] = now_down;
+                }
+                return 0;
+            }
+            if (msg == WM_LBUTTONDOWN || msg == WM_CLOSE) { finish(h, L""); return 0; }
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+    };
 };
 
 } // namespace sp

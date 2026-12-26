@@ -63,6 +63,7 @@ inline bool read_text_file(const std::wstring& p, std::string& out) {
     LARGE_INTEGER size;
     if (!GetFileSizeEx(h, &size) || size.QuadPart > 64LL * 1024 * 1024) { CloseHandle(h); return false; }
     out.resize((size_t)size.QuadPart);
+    if (out.empty()) { CloseHandle(h); return true; }
     DWORD n = 0;
     BOOL ok = ReadFile(h, &out[0], (DWORD)out.size(), &n, nullptr);
     CloseHandle(h);
