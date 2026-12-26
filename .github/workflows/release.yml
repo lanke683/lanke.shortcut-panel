@@ -100,11 +100,12 @@ jobs:
           PY
 
       - name: The tag must be v and the version in plugin.json
+        if: github.ref_type == 'tag'
         env:
           VERSION: ${{ steps.pack.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" != "tag" ] || [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
-            echo "::error::plugin.json 的 version 是 $VERSION，要从标签 v$VERSION 运行（现在是 $GITHUB_REF_TYPE $GITHUB_REF_NAME）"
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::plugin.json 的 version 是 $VERSION，要从标签 v$VERSION 运行（现在是 $GITHUB_REF_NAME）"
             exit 1
           fi
 
@@ -119,7 +120,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="v$VERSION"
           if ! gh release view "$tag" > /dev/null 2>&1; then
             gh release create "$tag" --verify-tag --title "$NAME $VERSION" \
               --notes "Win顺 设置 → 插件 → 从压缩包安装，选 $FILE。"
