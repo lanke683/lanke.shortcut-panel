@@ -49,7 +49,13 @@
 
 ## 源码与构建
 
-- 源码：<https://github.com/lanke683/lanke.shortcut-panel>
+- 源码：<https://github.com/lanke683/lanke.shortcut-panel>，`cpp/` 目录为本插件的 C++ 原生版源码；本版本对应标签 `v1.0.9`
 - 许可证：MIT，作者：lanke683
-- 版本：`1.0.7`（对应标签 `v1.0.7`）
-- 纯 Python，零第三方依赖，无需编译；推送 `v<version>` 标签后由 GitHub Actions 自动打包为 `.wsplugin`。
+- 版本：`1.0.9`，最低需要 Win顺 `0.22.0`
+- 构建方式：使用 Zig 0.13.0 以 `x86_64-windows-gnu` 目标编译 `cpp/main.cpp`，链接 Windows 系统库（GDI+、Shell、COM、DWM 等），无需第三方依赖：
+
+  ```sh
+  zig c++ -target x86_64-windows-gnu -std=c++17 -O1 -fno-lto -fno-rtti -municode -DNOMINMAX -DUNICODE -D_UNICODE -I cpp -o shortcut-panel.exe cpp/main.cpp -lgdiplus -lole32 -loleaut32 -lshell32 -lshlwapi -luser32 -lgdi32 -lcomctl32 -lcomdlg32 -ladvapi32 -ldwmapi
+  ```
+
+- 插件包自带编译好的 `shortcut-panel.exe`，无需 Python 或其他解释器；按 Win顺 插件库规则，含原生可执行文件的社区插件标记为「未审核原生插件」，安装与每次更新由用户自行确认，该标记不代表安全认证。
