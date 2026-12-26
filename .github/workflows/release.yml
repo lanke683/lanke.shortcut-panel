@@ -1,17 +1,160 @@
-# 插件作者：把这个文件复制到你的插件仓库，存成 .github/workflows/release.yml。
+# 捷径面板是自带 shortcut-panel.exe 的「未审核原生插件」：
+# 官方 package.yml / build.py 只收纯脚本包，遇到 exe 会拒绝，所以这里自建发版流水线。
+# 校验仍使用 Win顺 插件库的官方工具（check.py --unreviewed-native），打包规则与 build.py 一致。
 #
-# 以后发新版本：把 plugin.json 的 version 升上去（比如 1.2.3），提交，再推一个同样版本号的标签：
-# git tag v1.2.3
-# git push origin v1.2.3
-# 它会检查、打包，把 <id>-1.2.3.wsplugin 附到 v1.2.3 的 Release 上；运行页面的摘要里有插件库要的条目。
-# 打包只收提交过的文件，以点开头的（.github、.gitignore……）不收。
+# 发新版本：升 plugin.json 的 version，提交，再推同名标签 v<version>。
+# 本流水线校验、打包，并把 <id>-<version>.wsplugin 附到 v<version> 的 Release；
+# 插件库索引开了 autoUpdate，合并后会自动跟上，不用再提 PR。
 
 name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+
 jobs:
   package:
     permissions:
       contents: write
-    uses: LingCore/WinShun-plugins/.github/workflows/package.yml@main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - name: The checker from WinShun-plugins
+        uses: actions/checkout@v4
+        with:
+          repository: LingCore/WinShun-plugins
+          ref: main
+          path: registry
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check and pack native package
+        id: pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -I - plugin "$GITHUB_OUTPUT" <<'PY'
+          import hashlib, json, os, sys, zipfile
+          from pathlib import Path
+
+          sys.path.insert(0, 'registry/tools')
+          import check
+
+          folder = Path(sys.argv[1])
+          out_env = Path(sys.argv[2])
+
+          r = check.check_plugin(folder, expected_id='lanke.shortcut-panel', unreviewed_native=True)
+          for w in r.warnings:
+              print('warning:', w)
+          for e in r.errors:
+              print('error:', e)
+          if r.errors:
+              sys.exit(1)
+
+          manifest = json.loads((folder / 'plugin.json').read_text(encoding='utf-8'))
+          pid = manifest['id']
+          version = manifest['version']
+          name = manifest['name']
+          if isinstance(name, dict):
+              name = name.get('zh') or name.get('en') or pid
+
+          files = check.source_files(folder)
+          out = Path('out') / f'{pid}-{version}.wsplugin'
+          out.parent.mkdir(exist_ok=True)
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for p in files:
+                  z.write(p, p.relative_to(folder).as_posix())
+
+          data = out.read_bytes()
+          a = check.check_package(data, expected_id=pid, version=version,
+                                  label=out.name, unreviewed_native=True)
+          for w in a.warnings:
+              print('warning:', w)
+          for e in a.errors:
+              print('error:', e)
+          if a.errors:
+              sys.exit(1)
+
+          sha = hashlib.sha256(data).hexdigest()
+          exe = folder / 'shortcut-panel.exe'
+          exe_sha = hashlib.sha256(exe.read_bytes()).hexdigest() if exe.is_file() else ''
+          with out_env.open('a', encoding='utf-8') as f:
+              f.write(f'file={out.name}\n')
+              f.write(f'path={out}\n')
+              f.write(f'id={pid}\n')
+              f.write(f'version={version}\n')
+              f.write(f'name={name}\n')
+              f.write(f'sha256={sha}\n')
+              f.write(f'exe_sha256={exe_sha}\n')
+              f.write(f'entries={len(files)}\n')
+          print('packed', out.name, len(data), sha)
+          PY
+
+      - name: The tag must be v and the version in plugin.json
+        env:
+          VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::plugin.json 的 version 是 $VERSION，要从标签 v$VERSION 运行（现在是 $GITHUB_REF_TYPE $GITHUB_REF_NAME）"
+            exit 1
+          fi
+
+      - name: Attach the package to the release
+        id: release
+        env:
+          FILE: ${{ steps.pack.outputs.file }}
+          PATH_OUT: ${{ steps.pack.outputs.path }}
+          SHA: ${{ steps.pack.outputs.sha256 }}
+          NAME: ${{ steps.pack.outputs.name }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "$NAME $VERSION" \
+              --notes "Win顺 设置 → 插件 → 从压缩包安装，选 $FILE。"
+          fi
+          if gh release download "$tag" -p "$FILE" -D existing 2> /dev/null; then
+            if [ "$(sha256sum "existing/$FILE" | cut -d' ' -f1)" != "$SHA" ]; then
+              echo "::error::$tag 上已经有一个内容不同的 $FILE。发出去的包不能换：请升 version，再打一个新标签"
+              exit 1
+            fi
+            echo "$FILE is already on $tag, same contents"
+          else
+            gh release upload "$tag" "$PATH_OUT"
+          fi
+          echo "url=https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Build record
+        env:
+          FILE: ${{ steps.pack.outputs.file }}
+          SHA: ${{ steps.pack.outputs.sha256 }}
+          EXE_SHA: ${{ steps.pack.outputs.exe_sha256 }}
+          ENTRIES: ${{ steps.pack.outputs.entries }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          URL: ${{ steps.release.outputs.url }}
+        run: |
+          {
+            echo "## 构建记录（未审核原生插件）"
+            echo
+            echo "- 源码标签/提交：$GITHUB_REF_NAME / $GITHUB_SHA"
+            echo "- 版本：$VERSION"
+            echo "- 官方校验：check.py --unreviewed-native 通过（0 错误）"
+            echo "- 产物：$FILE（$ENTRIES 个文件）"
+            echo "- 包 SHA256：$SHA"
+            echo "- shortcut-panel.exe SHA256：$EXE_SHA"
+            echo "- 下载地址：$URL"
+            echo
+            echo "编译方式见仓库 README（Zig 0.13，源码在 cpp/）。"
+            echo "本流水线使用 Win顺 插件库官方 check.py 校验并沿用 build.py 的打包规则；带 exe 的社区插件按官方规则标为 unreviewed-native，不代表安全认证。"
+          } >> "$GITHUB_STEP_SUMMARY"
