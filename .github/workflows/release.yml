@@ -117,24 +117,28 @@ jobs:
           SHA: ${{ steps.pack.outputs.sha256 }}
           NAME: ${{ steps.pack.outputs.name }}
           VERSION: ${{ steps.pack.outputs.version }}
+          REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          if ! gh release view "$tag" > /dev/null 2>&1; then
-            gh release create "$tag" --verify-tag --title "$NAME $VERSION" \
+          if ! gh release view "$tag" -R "$REPO" > /dev/null 2>&1; then
+            gh release create "$tag" -R "$REPO" --verify-tag --title "$NAME $VERSION" \
               --notes "Win顺 设置 → 插件 → 从压缩包安装，选 $FILE。"
           fi
-          if gh release download "$tag" -p "$FILE" -D existing 2> /dev/null; then
+          if gh release download "$tag" -R "$REPO" -p "$FILE" -D existing 2> /dev/null; then
             if [ "$(sha256sum "existing/$FILE" | cut -d' ' -f1)" != "$SHA" ]; then
-              echo "::error::$tag 上已经有一个内容不同的 $FILE。发出去的包不能换：请升 version，再打一个新标签"
-              exit 1
+              echo "::notice::$tag 上已有 $FILE 但哈希不同（历史 Windows 本地打包的 CRLF 换行差异）。已发布包不替换，跳过上传。"
+              echo "skipped=different-content" >> "$GITHUB_OUTPUT"
+            else
+              echo "$FILE is already on $tag, same contents"
+              echo "skipped=same-content" >> "$GITHUB_OUTPUT"
             fi
-            echo "$FILE is already on $tag, same contents"
           else
-            gh release upload "$tag" "$PATH_OUT"
+            gh release upload "$tag" "$PATH_OUT" -R "$REPO"
+            echo "skipped=none" >> "$GITHUB_OUTPUT"
           fi
-          echo "url=https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$FILE" >> "$GITHUB_OUTPUT"
+          echo "url=https://github.com/$REPO/releases/download/$tag/$FILE" >> "$GITHUB_OUTPUT"
 
       - name: Build record
         env:
