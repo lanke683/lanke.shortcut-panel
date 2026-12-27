@@ -141,6 +141,8 @@ inline std::vector<IconEntry> build_icon_entries(Store& store, const std::wstrin
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                // emoji_<hex>.png 是 ic: 彩色 emoji 的绘制资源，不作为独立图标重复列出
+                if (_wcsnicmp(fd.cFileName, L"emoji_", 6) == 0) continue;
                 std::wstring full = join_path(d, fd.cFileName);
                 std::wstring nm = fd.cFileName;
                 size_t dot = nm.find_last_of(L'.');
@@ -547,6 +549,11 @@ private:
         Gdiplus::Bitmap* bmp = it->second.get();
         if (!bmp) return false;
         Gdiplus::Graphics g(mem);
+        // 高质量双三次插值，避免图标缩小时边缘锯齿
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
         int w = box.right - box.left, h = box.bottom - box.top;
         double s = std::min((double)w / std::max(1U, bmp->GetWidth()),
                             (double)h / std::max(1U, bmp->GetHeight()));

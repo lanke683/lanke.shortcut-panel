@@ -25,6 +25,47 @@ static const int SP_SNAP_ZONE = 40;
 static const int SP_BAND = 8;
 static const int SP_HIDE_MARGIN = 24;
 
+// 半透明分层窗口上图标/文字抗锯齿边缘的精确合成：
+// UpdateLayeredWindow 使用 AC_SRC_ALPHA，要求 RGB 已预乘 alpha。
+// 绘制缓冲区里图标/文字边缘像素 p = fg*t + base*(1-t)（不透明底板上的抗锯齿结果）；
+// 先按各通道归一化估算前景覆盖度 t，再输出预乘 RGB 与 alpha：
+//   a = base_a + (255 - base_a) * t
+//   rgb = p - base * (1 - t) * (1 - base_a / 255)
+// 这样 t=0 时等于半透明底板、t=1 时等于不透明前景，中间连续无硬边/毛边。
+// 底板由像素所在位置（普通区 / 悬停高亮块）传入，避免凭颜色猜底板导致误判。
+inline double edge_cover_channel(int p, int base) {
+    double up = (255 - base) > 0 ? (double)(p - base) / (255 - base) : 0.0;
+    double dn = base > 0 ? (double)(base - p) / base : 0.0;
+    return std::max(0.0, std::max(up, dn));
+}
+inline void edge_composite(unsigned char& pb, unsigned char& pg, unsigned char& pr,
+                           unsigned char& pa, int base_a,
+                           int base_r, int base_g, int base_b) {
+    double t = std::min(1.0, std::max(0.0,
+        std::max(edge_cover_channel(pr, base_r),
+                 std::max(edge_cover_channel(pg, base_g), edge_cover_channel(pb, base_b)))));
+    double k = (1.0 - t) * (1.0 - base_a / 255.0);
+    int nb = (int)std::lround(pb - base_b * k);
+    int ng = (int)std::lround(pg - base_g * k);
+    int nr = (int)std::lround(pr - base_r * k);
+    auto clamp255 = [](int v) -> unsigned char {
+        return (unsigned char)(v < 0 ? 0 : (v > 255 ? 255 : v));
+    };
+    pb = clamp255(nb); pg = clamp255(ng); pr = clamp255(nr);
+    pa = (unsigned char)std::lround(base_a + (255 - base_a) * t);
+}
+
+// 图标缩放抗锯齿：GDI 默认 STRETCH_BLACKONWHITE 对 HICON 做点采样，
+// 缩小到磁贴尺寸时边缘锯齿明显；HALFTONE 启用高质量重采样，且必须重置 brush origin。
+inline int begin_halftone(HDC dc) {
+    int old = SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    return old;
+}
+inline void end_halftone(HDC dc, int old) {
+    if (old > 0) SetStretchBltMode(dc, old);
+}
+
 // COLORREF helpers
 inline COLORREF sp_rgb(int r, int g, int b) { return (COLORREF)((b << 16) | (g << 8) | r); }
 static const COLORREF C_BG = sp_rgb(30, 30, 34);
@@ -217,6 +258,20 @@ inline bool in_trigger(const std::string& edge, int mx, int my, const Rect& work
     return work.r - band <= mx && mx <= work.r && ey - 30 <= my && my <= ey + wh + 30;
 }
 
+// 鼠标快速划过窄触发带时，两个轮询采样点可能都落在带外；
+// 对 (ax,ay)->(bx,by) 线段按约 2px 步长补采，判断是否真实穿过触发带。
+inline bool crosses_trigger(const std::string& edge, int ax, int ay, int bx, int by,
+                            const Rect& work, int ex, int ey, int ww, int wh, int band) {
+    int dx = bx - ax, dy = by - ay;
+    int n = std::min<int>(128, std::max<int>(std::abs(dx), std::abs(dy)) / 2);
+    for (int i = 1; i < n; ++i) {
+        int x = ax + dx * i / n;
+        int y = ay + dy * i / n;
+        if (in_trigger(edge, x, y, work, ex, ey, ww, wh, band)) return true;
+    }
+    return false;
+}
+
 // Default colored icon PNG mapping, aligned with default_icon_png() in launcher_win.py.
 inline std::wstring default_icon_png(const std::wstring& plugin_dir, const Json& item,
                                      const std::wstring& icon_hint) {
@@ -228,12 +283,19 @@ inline std::wstring default_icon_png(const std::wstring& plugin_dir, const Json&
     std::wstring tag;
     if (low.size() > 3 && low.substr(0, 3) == L"ph:") tag = low.substr(3);
 
+    // 新机图标基线：与本机当前保留的图标一致（icons 下 4 个 + system_icons 下 25 个彩色 emoji PNG），
+    // 不再引用已删除的 action/search/shell/url.png；占位图标改用语义对应的彩色 emoji PNG。
     struct Pair { const wchar_t* key; const wchar_t* png; };
     static const Pair ph[] = {
-        {L"search", L"search.png"}, {L"folder", L"folder.png"}, {L"globe", L"url.png"},
-        {L"web", L"url.png"}, {L"desktop", L"shell.png"}, {L"screenshot", L"shell.png"},
+        {L"search", L"system_icons/emoji_1f50d.png"},
+        {L"folder", L"folder.png"},
+        {L"globe", L"system_icons/emoji_1f310.png"},
+        {L"web", L"system_icons/emoji_1f310.png"},
+        {L"desktop", L"system_icons/emoji_1f5a5.png"},
+        {L"screenshot", L"system_icons/emoji_1f4f7.png"},
         {L"code", L"script.png"}, {L"terminal", L"script.png"}, {L"github", L"script.png"},
-        {L"play", L"action.png"}, {L"note", L"app.png"}, {L"file", L"app.png"},
+        {L"play", L"system_icons/emoji_1f680.png"},
+        {L"note", L"app.png"}, {L"file", L"app.png"},
         {L"text", L"app.png"}, {L"app-window", L"app.png"}, {L"app", L"app.png"},
     };
     std::wstring fn;
@@ -244,9 +306,12 @@ inline std::wstring default_icon_png(const std::wstring& plugin_dir, const Json&
         std::string kind = item.find("kind") ? item["kind"].as_string() : "";
         struct KP { const char* kind; const wchar_t* png; };
         static const KP kp[] = {
-            {"app", L"app.png"}, {"folder", L"folder.png"}, {"url", L"url.png"},
-            {"action", L"action.png"}, {"script", L"script.png"}, {"hotkey", L"hotkey.png"},
-            {"shell", L"shell.png"}, {"search", L"search.png"},
+            {"app", L"app.png"}, {"folder", L"folder.png"},
+            {"url", L"system_icons/emoji_1f310.png"},
+            {"action", L"system_icons/emoji_1f680.png"},
+            {"script", L"script.png"}, {"hotkey", L"hotkey.png"},
+            {"shell", L"system_icons/emoji_1f5a5.png"},
+            {"search", L"system_icons/emoji_1f50d.png"},
         };
         for (const auto& p : kp) if (kind == p.kind) { fn = p.png; break; }
     }
@@ -254,7 +319,9 @@ inline std::wstring default_icon_png(const std::wstring& plugin_dir, const Json&
         for (const auto& p : ph) if (hay.find(p.key) != std::wstring::npos) { fn = p.png; break; }
     }
     if (fn.empty()) fn = L"app.png";
-    std::wstring full = join_path(join_path(plugin_dir, L"icons"), fn);
+    std::wstring full = (fn.find(L"/") != std::wstring::npos)
+        ? join_path(plugin_dir, fn)
+        : join_path(join_path(plugin_dir, L"icons"), fn);
     return file_exists(full) ? full : std::wstring();
 }
 

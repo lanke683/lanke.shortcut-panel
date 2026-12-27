@@ -2,8 +2,11 @@
   "$schema": "https://raw.githubusercontent.com/LingCore/WinShun-plugins/main/schema/plugin.schema.json",
   "manifest": 1,
   "id": "lanke.shortcut-panel",
-  "name": {"zh": "捷径面板", "en": "Shortcut Panel"},
-  "version": "1.0.11",
+  "name": {
+    "zh": "捷径面板",
+    "en": "Shortcut Panel"
+  },
+  "version": "1.0.12",
   "description": "可贴边隐藏的悬浮图标面板：拖到屏幕边缘自动吸附收起，鼠标靠近滑出；单击打开程序/文件/文件夹/网址，拖入文件即成磁贴，右键可运行命令或脚本、添加网址搜索与收藏夹。随 Win顺 启动。",
   "license": "MIT",
   "author": "lanke683",
@@ -12,23 +15,43 @@
     "start": "eager",
     "program": "shortcut-panel.exe"
   },
-  "permissions": ["ui", "processes", "winshun:open", "files:write"],
+  "permissions": [
+    "ui",
+    "processes",
+    "winshun:open",
+    "files:write"
+  ],
   "settingsWindow": true,
   "settings": [
     {
       "key": "autoOpen",
       "type": "bool",
-      "title": {"zh": "随 Win顺 启动自动打开", "en": "Open panel on WinShun start"},
-      "hint": {"zh": "关闭后需搜索「捷径」手动打开", "en": "If off, search '捷径' to open manually"},
+      "title": {
+        "zh": "随 Win顺 启动自动打开",
+        "en": "Open panel on WinShun start"
+      },
+      "hint": {
+        "zh": "关闭后需搜索「捷径」手动打开",
+        "en": "If off, search '捷径' to open manually"
+      },
       "default": true
     }
   ],
   "commands": [
     {
       "id": "main",
-      "keyword": ["捷径", "shortcut-panel"],
-      "title": {"zh": "捷径面板", "en": "Shortcut Panel"},
-      "hint": {"zh": "回车打开捷径面板（面板平时随 Win顺 自动就绪）", "en": "Enter to open the panel (it auto-opens with WinShun)"}
+      "keyword": [
+        "捷径",
+        "shortcut-panel"
+      ],
+      "title": {
+        "zh": "捷径面板",
+        "en": "Shortcut Panel"
+      },
+      "hint": {
+        "zh": "回车打开捷径面板（面板平时随 Win顺 自动就绪）",
+        "en": "Enter to open the panel (it auto-opens with WinShun)"
+      }
     }
   ],
   "minWinShun": "0.22.0"

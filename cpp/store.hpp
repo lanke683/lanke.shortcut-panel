@@ -123,9 +123,10 @@ struct Store {
             it["icon"] = Json::string(icon);
             return it;
         };
-        items.push(mk("it_notepad", "记事本", "app", "notepad.exe", "ph:note"));
-        items.push(mk("it_explorer", "此电脑", "folder", "shell:MyComputerFolder", "ph:desktop"));
-        items.push(mk("it_bing", "必应搜索", "url", "https://www.bing.com", "ph:globe"));
+        // 新机初始面板固定使用彩色 Emoji 图标（与图标选择器 ic: 项一致）
+        items.push(mk("it_notepad", "记事本", "app", "notepad.exe", "ic:\xf0\x9f\x93\x84"));
+        items.push(mk("it_explorer", "此电脑", "folder", "shell:MyComputerFolder", "ic:\xf0\x9f\x96\xa5\xef\xb8\x8f"));
+        items.push(mk("it_bing", "必应搜索", "url", "https://www.bing.com", "ic:\xf0\x9f\x8c\x90"));
         cat["items"] = items;
         cats.push(cat);
         d["categories"] = cats;

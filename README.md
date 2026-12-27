@@ -50,7 +50,7 @@
 
 ## 源码与构建
 
-- 源码：<https://github.com/lanke683/lanke.shortcut-panel>，`cpp/` 目录为本插件的 C++ 原生版源码；本版本对应标签 `v1.0.10`
+- 源码：<https://github.com/lanke683/lanke.shortcut-panel>，`cpp/` 目录为本插件的 C++ 原生版源码；本版本对应标签 `v1.0.12`
 - 许可证：MIT，作者：lanke683
 - 版本：`1.0.10`，最低需要 Win顺 `0.22.0`
 - 构建方式：使用 Zig 0.13.0 以 `x86_64-windows-gnu` 目标编译 `cpp/main.cpp`，链接 Windows 系统库（GDI+、Shell、COM、DWM 等），无需第三方依赖：

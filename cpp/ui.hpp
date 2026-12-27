@@ -736,13 +736,13 @@ public:
             WS_POPUP, x, y, W, H, nullptr, nullptr, wc.hInstance, &st);
         if (!hwnd) return L"";
         st.hwnd = hwnd;
-        int r = std::max(4, (int)std::lround(10 * st.scale));
+        int r = std::max(4, (int)std::lround(8 * st.scale));
         HRGN hrgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, r, r);
         if (hrgn) { SetWindowRgn(hwnd, hrgn, TRUE); DeleteObject(hrgn); }
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-        st.font_title = CreateFontW(-(int)std::lround(13 * st.scale), 0, 0, 0, 400, 0, 0, 0,
+        st.font_title = CreateFontW(-(int)std::lround(12.5 * st.scale), 0, 0, 0, 400, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, 0, 0, L"Microsoft YaHei UI");
-        st.font_big = CreateFontW(-(int)std::lround(26 * st.scale), 0, 0, 0, 600, 0, 0, 0,
+        st.font_big = CreateFontW(-(int)std::lround(12.5 * st.scale), 0, 0, 0, 500, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, 0, 0, L"Microsoft YaHei UI");
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, 1, 30, nullptr);
@@ -1346,6 +1346,16 @@ private:
         }
     }
 
+    // 宿主 Look.qml 深色主题：menuFill #2F2F35、menuEdge 白 8%、capEdge 白 16%、
+    // ink #F2F2F5、ink2 #B6B6BF、ink3 #8C8C96、keyHintRadius 5、menuRadius 8
+    static const COLORREF C_HK_BG = RGB(47, 47, 53);
+    static const COLORREF C_HK_SHADOW = RGB(20, 20, 23);
+    static const COLORREF C_HK_EDGE = RGB(64, 64, 70);
+    static const COLORREF C_HK_CAP_EDGE = RGB(80, 80, 86);
+    static const COLORREF C_HK_INK = RGB(242, 242, 245);
+    static const COLORREF C_HK_INK2 = RGB(182, 182, 191);
+    static const COLORREF C_HK_INK3 = RGB(140, 140, 150);
+
     struct HotkeyRecState {
         HWND hwnd = nullptr;
         std::wstring combo, preview;
@@ -1376,32 +1386,106 @@ private:
             if (!st) return DefWindowProcW(h, msg, wp, lp);
             if (msg == WM_ERASEBKGND) return 1;
             if (msg == WM_PAINT) {
+                // 宿主 HotkeyRecorder 样式：深色圆角卡片 + 1px 中性描边 + 键帽胶囊
                 PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
                 RECT rc; GetClientRect(h, &rc);
                 int W = rc.right, H = rc.bottom;
-                HBRUSH br = CreateSolidBrush(C_BG);
-                FillRect(dc, &rc, br);
-                DeleteObject(br);
-                SetBkMode(dc, TRANSPARENT);
-                HFONT old = (HFONT)SelectObject(dc, st->font_title);
-                SetTextColor(dc, C_SUB);
-                RECT r = { 0, (int)std::lround(12 * st->scale), W, (int)std::lround(40 * st->scale) };
-                DrawTextW(dc, utf8_to_wide("\xe5\xbd\x95\xe5\x88\xb6\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae").c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                HDC mem = CreateCompatibleDC(dc);
+                HBITMAP bm = CreateCompatibleBitmap(dc, W, H);
+                HGDIOBJ oldbm = bm ? SelectObject(mem, bm) : nullptr;
+                HBRUSH bg = CreateSolidBrush(C_HK_BG);
+                HBRUSH sh = CreateSolidBrush(C_HK_SHADOW);
+                HPEN edge = CreatePen(PS_SOLID, std::max(1, (int)std::lround(st->scale)), C_HK_EDGE);
+                HPEN capedge = CreatePen(PS_SOLID, std::max(1, (int)std::lround(st->scale)), C_HK_CAP_EDGE);
+                HGDIOBJ oldbr = (HGDIOBJ)GetCurrentObject(mem, OBJ_BRUSH);
+                HGDIOBJ oldpn = (HGDIOBJ)GetCurrentObject(mem, OBJ_PEN);
+                int rad = std::max(4, (int)std::lround(8 * st->scale));
+                int caprad = std::max(2, (int)std::lround(5 * st->scale));
+                RECT full = { 0, 0, W, H };
+                FillRect(mem, &full, bg);
+                // 轻微底部阴影（宿主 menuFrame 的浅阴影）
+                HGDIOBJ osh = SelectObject(mem, sh);
+                HGDIOBJ open = SelectObject(mem, GetStockObject(NULL_PEN));
+                int sy = (int)std::lround(3 * st->scale);
+                RoundRect(mem, (int)std::lround(2 * st->scale), sy,
+                          W - (int)std::lround(2 * st->scale), H + sy, rad * 2, rad * 2);
+                // 卡片主体 + 1px 中性描边
+                SelectObject(mem, bg);
+                SelectObject(mem, edge);
+                RoundRect(mem, 0, 0, W, H, rad * 2, rad * 2);
+                SelectObject(mem, osh);
+                SelectObject(mem, open);
+                SetBkMode(mem, TRANSPARENT);
+                HFONT old = (HFONT)SelectObject(mem, st->font_title);
+                SetTextColor(mem, C_HK_INK3);
+                RECT r = { 0, (int)std::lround(12 * st->scale), W, (int)std::lround(38 * st->scale) };
+                DrawTextW(mem, utf8_to_wide("\xe5\xbd\x95\xe5\x88\xb6\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae").c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 bool locked = !st->combo.empty();
-                std::wstring shown = locked ? st->combo
-                    : (st->preview.empty() ? utf8_to_wide("\xe8\xaf\xb7\xe6\x8c\x89\xe4\xb8\x8b\xe7\xbb\x84\xe5\x90\x88\xe9\x94\xae\xe2\x80\xa6") : st->preview);
-                SelectObject(dc, locked ? st->font_big : st->font_title);
-                SetTextColor(dc, locked ? C_ICON : C_TEXT);
-                r = { (int)std::lround(12 * st->scale), (int)std::lround(46 * st->scale),
-                      W - (int)std::lround(12 * st->scale), (int)std::lround(100 * st->scale) };
-                DrawTextW(dc, shown.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, st->font_title);
-                SetTextColor(dc, C_SUB);
+                std::wstring shown = locked ? st->combo : st->preview;
+                int mid_t = (int)std::lround(46 * st->scale);
+                int mid_b = (int)std::lround(98 * st->scale);
+                if (shown.empty()) {
+                    SelectObject(mem, st->font_title);
+                    SetTextColor(mem, C_HK_INK2);
+                    r = { (int)std::lround(12 * st->scale), mid_t,
+                          W - (int)std::lround(12 * st->scale), mid_b };
+                    DrawTextW(mem, utf8_to_wide("\xe8\xaf\xb7\xe6\x8c\x89\xe4\xb8\x8b\xe7\xbb\x84\xe5\x90\x88\xe9\x94\xae\xe2\x80\xa6").c_str(),
+                              -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    // 按 "+" 拆成每个键的键帽，中间用 "+" 连接
+                    std::vector<std::wstring> caps;
+                    std::wstring cur;
+                    for (wchar_t c : shown) {
+                        if (c == L'+') { if (!cur.empty()) caps.push_back(cur); cur.clear(); }
+                        else cur += c;
+                    }
+                    if (!cur.empty()) caps.push_back(cur);
+                    SelectObject(mem, st->font_big);
+                    SIZE sz = { 0, 0 };
+                    int cap_h = std::max(18, (int)std::lround(24 * st->scale));
+                    int sep_w = std::max(12, (int)std::lround(16 * st->scale));
+                    std::vector<int> cw;
+                    int total_w = 0;
+                    for (size_t i = 0; i < caps.size(); ++i) {
+                        GetTextExtentPoint32W(mem, caps[i].c_str(), (int)caps[i].size(), &sz);
+                        int w = std::max(cap_h, (int)sz.cx + std::max(12, (int)std::lround(12 * st->scale)));
+                        cw.push_back(w);
+                        total_w += w + (i ? sep_w : 0);
+                    }
+                    int x = std::max(8, (W - total_w) / 2);
+                    int y = (mid_t + mid_b - cap_h) / 2;
+                    HGDIOBJ ob = SelectObject(mem, bg);
+                    HGDIOBJ op = SelectObject(mem, capedge);
+                    for (size_t i = 0; i < caps.size(); ++i) {
+                        if (i) {
+                            SetTextColor(mem, C_HK_INK3);
+                            RECT pr = { x, y, x + sep_w, y + cap_h };
+                            DrawTextW(mem, L"+", -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            x += sep_w;
+                        }
+                        RoundRect(mem, x, y, x + cw[i], y + cap_h, caprad * 2, caprad * 2);
+                        SetTextColor(mem, C_HK_INK2);
+                        RECT tr = { x, y, x + cw[i], y + cap_h };
+                        DrawTextW(mem, caps[i].c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        x += cw[i];
+                    }
+                    SelectObject(mem, op);
+                    SelectObject(mem, ob);
+                }
+                SelectObject(mem, st->font_title);
+                SetTextColor(mem, C_HK_INK3);
                 r = { 0, H - (int)std::lround(34 * st->scale), W, H - (int)std::lround(10 * st->scale) };
                 std::wstring tip = locked ? utf8_to_wide("\xe6\x9d\xbe\xe5\xbc\x80\xe6\x8c\x89\xe9\x94\xae\xe5\x90\x8e\xe8\x87\xaa\xe5\x8a\xa8\xe6\xb7\xbb\xe5\x8a\xa0")
                                           : utf8_to_wide("Esc / \xe7\x82\xb9\xe6\xad\xa4\xe7\xaa\x97\xe5\x8f\xa3\xe5\x8f\x96\xe6\xb6\x88");
-                DrawTextW(dc, tip.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, old);
+                DrawTextW(mem, tip.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(mem, old);
+                SelectObject(mem, oldpn);
+                SelectObject(mem, oldbr);
+                BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+                if (oldbm) SelectObject(mem, oldbm);
+                if (bm) DeleteObject(bm);
+                DeleteDC(mem);
+                DeleteObject(bg); DeleteObject(sh); DeleteObject(edge); DeleteObject(capedge);
                 EndPaint(h, &ps); return 0;
             }
             if (msg == WM_TIMER) {

@@ -33,6 +33,8 @@ static const UINT APP_RELOAD = WM_APP + 8;
 static const UINT APP_STYLE = WM_APP + 9;
 static const UINT TIMER_ID = 1;
 static const UINT ANIM_TIMER_ID = 2;
+static const int ANIM_IN_MS = 240;    // 贴边展开：柔和缓出
+static const int ANIM_OUT_MS = 140;   // 贴边收回：利落，不拖沓
 // style.json / window.json 中的数值以 200% 缩放（192 DPI）下的物理像素为基准，
 // 即 96 DPI 逻辑像素的 2 倍；固定基准可保证不同缩放的设备视觉比例一致。
 static const int REF_DPI = 192;
@@ -255,6 +257,8 @@ private:
     double keep_until_ = 0.0;
     double last_activity_ = 0.0, last_trim_ = 0.0;
     POINT last_cursor_ = { -1, -1 };
+    POINT edge_prev_cursor_ = { -1, -1 };
+    bool edge_cursor_valid_ = false;   // 边缘触发轨迹穿越检测用
     bool down_docked_ = false, pressed_ = false, decided_ = false;
     bool tile_drag_ = false, drag_outside_ = false, down_ctrl_ = false;
     int drag_from_ = -1;
@@ -271,7 +275,8 @@ private:
         bool is_out = false;
         bool need_redraw = false;
         int sx = 0, sy = 0, tx = 0, ty = 0;
-        int steps = 0, cur = 0;
+        ULONGLONG start_ms = 0;
+        int duration_ms = ANIM_IN_MS;
     } anim_;
 
     HFONT font_icon_ = nullptr, font_small_ = nullptr, font_emoji_ = nullptr;
@@ -583,6 +588,10 @@ private:
         typedef int (WINAPI *PFN_GetImageHeight)(void*, UINT*);
         typedef int (WINAPI *PFN_CreateFromHDC)(HDC, void**);
         typedef int (WINAPI *PFN_DrawImageRectI)(void*, void*, int, int, int, int);
+        typedef int (WINAPI *PFN_SetInterpolationMode)(void*, int);
+        typedef int (WINAPI *PFN_SetPixelOffsetMode)(void*, int);
+        typedef int (WINAPI *PFN_SetSmoothingMode)(void*, int);
+        typedef int (WINAPI *PFN_SetCompositingQuality)(void*, int);
         typedef int (WINAPI *PFN_DisposeImage)(void*);
         typedef int (WINAPI *PFN_DeleteGraphics)(void*);
         HMODULE gd = GetModuleHandleW(L"gdiplus.dll");
@@ -592,6 +601,10 @@ private:
         auto img_h = (PFN_GetImageHeight)GetProcAddress(gd, "GdipGetImageHeight");
         auto from_hdc = (PFN_CreateFromHDC)GetProcAddress(gd, "GdipCreateFromHDC");
         auto draw_i = (PFN_DrawImageRectI)GetProcAddress(gd, "GdipDrawImageRectI");
+        auto set_interp = (PFN_SetInterpolationMode)GetProcAddress(gd, "GdipSetInterpolationMode");
+        auto set_pixel = (PFN_SetPixelOffsetMode)GetProcAddress(gd, "GdipSetPixelOffsetMode");
+        auto set_smooth = (PFN_SetSmoothingMode)GetProcAddress(gd, "GdipSetSmoothingMode");
+        auto set_comp = (PFN_SetCompositingQuality)GetProcAddress(gd, "GdipSetCompositingQuality");
         auto dispose = (PFN_DisposeImage)GetProcAddress(gd, "GdipDisposeImage");
         auto del_g = (PFN_DeleteGraphics)GetProcAddress(gd, "GdipDeleteGraphics");
         if (!from_stream || !img_w || !img_h || !from_hdc || !draw_i) return false;
@@ -625,6 +638,11 @@ private:
             int dw = std::max(1, (int)(iw * sc)), dh = std::max(1, (int)(ih * sc));
             int x = rc.l + ((rc.r - rc.l) - dw) / 2;
             int y = rc.t + ((rc.b - rc.t) - dh) / 2;
+            // GDI+ 默认 Bilinear 缩小图片会产生锯齿/走样，启用高质量双三次插值
+            if (set_interp) set_interp(g, 7);      // InterpolationModeHighQualityBicubic
+            if (set_pixel) set_pixel(g, 4);        // PixelOffsetModeHalf
+            if (set_smooth) set_smooth(g, 2);      // SmoothingModeHighQuality
+            if (set_comp) set_comp(g, 2);          // CompositingQualityHighQuality
             draw_i(g, img, x, y, dw, dh);
         }
         if (g && del_g) del_g(g);
@@ -735,6 +753,7 @@ private:
         FillRect(mem, &full, br);
         DeleteObject(br);
         SetBkMode(mem, TRANSPARENT);
+        int old_stretch = begin_halftone(mem);   // DrawIconEx 缩放到磁贴尺寸时抗锯齿
         auto items = display_items();
         for (int i = 0; i < (int)items.size(); ++i)
             paint_tile(mem, items[i], tile_rect(i), i == hover_, tile_drag_ && i == drag_from_);
@@ -760,23 +779,37 @@ private:
         int mb = (sel_b * ta + bg_b * (255 - ta)) / 255;
         int mg = (sel_g * ta + bg_g * (255 - ta)) / 255;
         int mr = (sel_r * ta + bg_r * (255 - ta)) / 255;
-        int total = W * H;
-        for (int i = 0; i < total; ++i, px += 4) {
-            unsigned char b = px[0], g = px[1], rr = px[2];
-            if (b == 255 && g == 0 && rr == 255) {
-                px[0] = px[1] = px[2] = px[3] = 0;
-            } else if (b == bg_b && g == bg_g && rr == bg_r) {
-                px[0] = (unsigned char)(bg_b * a / 255);
-                px[1] = (unsigned char)(bg_g * a / 255);
-                px[2] = (unsigned char)(bg_r * a / 255);
-                px[3] = (unsigned char)a;
-            } else if (b == sel_b && g == sel_g && rr == sel_r) {
-                px[0] = (unsigned char)(mb * a / 255);
-                px[1] = (unsigned char)(mg * a / 255);
-                px[2] = (unsigned char)(mr * a / 255);
-                px[3] = (unsigned char)a;
-            } else {
-                px[3] = 255;
+        // 悬停高亮块位置：决定图标/文字边缘合成时使用的底板色
+        int hot_l = 0, hot_t = 0, hot_r = -1, hot_b = -1;
+        if (hover_ >= 0 && hover_ < (int)items.size() && !tile_drag_) {
+            Rect hrc = tile_rect(hover_);
+            hot_l = hrc.l; hot_t = hrc.t; hot_r = hrc.r; hot_b = hrc.b;
+        }
+        for (int y = 0, i = 0; y < H; ++y) {
+            bool hot_row = (y >= hot_t && y < hot_b);
+            for (int x = 0; x < W; ++x, ++i, px += 4) {
+                unsigned char b = px[0], g = px[1], rr = px[2];
+                bool in_hot = hot_row && (x >= hot_l && x < hot_r);
+                int br = in_hot ? sel_r : bg_r;
+                int bg_ = in_hot ? sel_g : bg_g;
+                int bb = in_hot ? sel_b : bg_b;
+                if (b == 255 && g == 0 && rr == 255) {
+                    px[0] = px[1] = px[2] = px[3] = 0;
+                } else if (b == bg_b && g == bg_g && rr == bg_r) {
+                    px[0] = (unsigned char)(bg_b * a / 255);
+                    px[1] = (unsigned char)(bg_g * a / 255);
+                    px[2] = (unsigned char)(bg_r * a / 255);
+                    px[3] = (unsigned char)a;
+                } else if (b == sel_b && g == sel_g && rr == sel_r) {
+                    px[0] = (unsigned char)(mb * a / 255);
+                    px[1] = (unsigned char)(mg * a / 255);
+                    px[2] = (unsigned char)(mr * a / 255);
+                    px[3] = (unsigned char)a;
+                } else {
+                    // 图标/文字抗锯齿边缘：按所在底板反解覆盖度，输出预乘 alpha 的 RGB，
+                    // 与半透明底板无缝衔接，消除实色锯齿毛边
+                    edge_composite(px[0], px[1], px[2], px[3], a, br, bg_, bb);
+                }
             }
         }
         if (hrgn) { SelectClipRgn(mem, nullptr); DeleteObject(hrgn); }
@@ -786,6 +819,7 @@ private:
         SIZE sz = { W, H };
         UpdateLayeredWindow(hwnd_.load(), screen, nullptr, &sz, mem, &pt, 0, &bf, ULW_ALPHA);
         ReleaseDC(nullptr, screen);
+        end_halftone(mem, old_stretch);
     }
 
     void invalidate() {
@@ -807,34 +841,31 @@ private:
     }
 
     // ---------- dock / slide ----------
-    // 非阻塞分帧滑动：原实现在 WM_TIMER 里连续 Sleep + SetWindowPos，
-    // 200% DPI 下 7 步会锁死 UI 线程约 205ms 并积压鼠标消息，表现为收回掉帧。
-    // 现在立即走第一帧、其余帧交给 ANIM_TIMER_ID，每帧只做一次位移。
+    // 非阻塞按时间插值滑动：以 GetTickCount64 计时，二次缓出（快起慢停），
+    // 展开 ANIM_IN_MS / 收回 ANIM_OUT_MS，每帧只做一次位移，不重绘分层位图。
     void cancel_anim() {
         HWND h = hwnd_.load();
         if (h && IsWindow(h)) KillTimer(h, ANIM_TIMER_ID);
         anim_ = SlideAnim();
     }
-    void slide(int tx, int ty, int steps = 3, int interval_ms = 6, bool is_out = false) {
+    void slide(int tx, int ty, int duration_ms = ANIM_IN_MS, bool is_out = false) {
         HWND h = hwnd_.load();
         if (!h) return;
         RECT rc; GetWindowRect(h, &rc);
-        steps = std::max(1, steps);
+        duration_ms = std::max(1, duration_ms);
         if (!ulw_.bm) repaint_now();   // 画布已释放时先重建，避免展开首帧空白
         anim_.active = true;
         anim_.is_out = is_out;
         anim_.need_redraw = false;
         anim_.sx = rc.left; anim_.sy = rc.top;
         anim_.tx = tx; anim_.ty = ty;
-        anim_.steps = steps;
-        anim_.cur = 1;
+        anim_.duration_ms = duration_ms;
+        ULONGLONG now_ms = GetTickCount64();
+        // 预扣首拍约 16ms，点击/触发立刻有位移反馈，总时长仍受 duration_ms 约束
+        anim_.start_ms = now_ms > 16 ? now_ms - 16 : 0;
         last_activity_ = now_sec();
-        SetWindowPos(h, nullptr, rc.left + (tx - rc.left) / steps,
-                     rc.top + (ty - rc.top) / steps,
-                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if (steps > 1)
-            SetTimer(h, ANIM_TIMER_ID, (UINT)std::max(1, interval_ms), nullptr);
-        else finish_slide();
+        SetTimer(h, ANIM_TIMER_ID, 10, nullptr);
+        on_anim_tick();
     }
     void finish_slide() {
         HWND h = hwnd_.load();
@@ -844,7 +875,6 @@ private:
         if (is_out) {
             shown_ = false;
             hide_at_ = now_sec();
-            rearm_ = false;
             dock_z_restore();
         } else {
             shown_ = true;
@@ -857,13 +887,25 @@ private:
         if (!anim_.active) { cancel_anim(); return; }
         HWND h = hwnd_.load();
         if (!h || !IsWindow(h)) { anim_.active = false; return; }
-        ++anim_.cur;
-        int nx = anim_.sx + (anim_.tx - anim_.sx) * anim_.cur / anim_.steps;
-        int ny = anim_.sy + (anim_.ty - anim_.sy) * anim_.cur / anim_.steps;
+        ULONGLONG now_ms = GetTickCount64();
+        ULONGLONG elapsed = now_ms >= anim_.start_ms ? now_ms - anim_.start_ms : 0;
+        double t = (double)elapsed / (double)anim_.duration_ms;
+        if (t >= 1.0) {
+            SetWindowPos(h, nullptr, anim_.tx, anim_.ty, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            last_activity_ = now_sec();
+            finish_slide();
+            return;
+        }
+        // 二次缓出：起手利落、末端减速停靠，避免匀速硬停
+        double e = 1.0 - (1.0 - t) * (1.0 - t);
+        double dx = (double)(anim_.tx - anim_.sx) * e;
+        double dy = (double)(anim_.ty - anim_.sy) * e;
+        int nx = anim_.sx + (int)(dx + (dx >= 0 ? 0.5 : -0.5));
+        int ny = anim_.sy + (int)(dy + (dy >= 0 ? 0.5 : -0.5));
         SetWindowPos(h, nullptr, nx, ny, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         last_activity_ = now_sec();
-        if (anim_.cur >= anim_.steps) finish_slide();
     }
     void enter_dock(const std::string& e) {
         HWND h = hwnd_.load();
@@ -929,9 +971,10 @@ private:
         int sx, sy, hx, hy;
         dock_targets(edge_, work, mon.b, rc.right - rc.left, rc.bottom - rc.top,
                      SP_PEEK, 0, dock_along_, sx, sy, hx, hy);
-        // 保持与 Python 版一致的 7 步节奏，但改为非阻塞分帧后每帧约 16ms（60fps），
-        // UI 线程不再被 Sleep 锁死，收回更顺滑。
-        slide(hx, hy, 7, 1, true);
+        // 收回更利落（约 140ms）；此刻鼠标多半还在触发带里，
+        // 先复位 rearm_，等它离开触发带再靠近才弹，避免点击磁贴后自己弹回。
+        rearm_ = false;
+        slide(hx, hy, ANIM_OUT_MS, true);
     }
     void slide_in() {
         if (!hwnd_.load()) return;
@@ -941,7 +984,7 @@ private:
         int sx, sy, hx, hy;
         dock_targets(edge_, work, mon.b, rc.right - rc.left, rc.bottom - rc.top,
                      0, 0, dock_along_, sx, sy, hx, hy);
-        slide(sx, sy, 3, 1, false);
+        slide(sx, sy, ANIM_IN_MS, false);
     }
     void do_pending_hide() {
         pending_hide_ = false;
@@ -957,7 +1000,7 @@ private:
         HWND h = hwnd_.load();
         refresh_settings_open();
         sync_topmost();   // 勾选置顶优先级最高：被外部降层时立刻补回，平时零开销
-        if (!h || anim_.active || dragging_ || active_edit_ || menu_is_busy()) return;
+        if (!h || dragging_ || active_edit_ || menu_is_busy()) return;
         if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) { left_at_ = 0.0; return; }
         double now = now_sec();
         POINT p; GetCursorPos(&p);
@@ -972,6 +1015,7 @@ private:
             if (!shown_) release_ulw();
             last_trim_ = now;
         }
+        bool anim_busy = anim_.active;
         RECT rc; GetWindowRect(h, &rc);
         int m = SP_HIDE_MARGIN;
         bool inside = (rc.left - m) <= p.x && p.x <= (rc.right + m) &&
@@ -992,6 +1036,22 @@ private:
         int sx, sy, hx, hy;
         dock_targets(edge_, work, mon.b, ww, wh, 0, 0, dock_along_, sx, sy, hx, hy);
         bool near_edge = in_trigger(edge_, p.x, p.y, work, sx, sy, ww, wh, SP_BAND);
+        // 8px 触发带很窄，鼠标快速划过时采样点可能直接跨过；
+        // 对上一采样点到当前点的线段按 2px 步长补采，真正扫过触发带才算命中，
+        // 不扩大静态触发带，避免误弹。
+        if (!near_edge && edge_cursor_valid_ &&
+            crosses_trigger(edge_, edge_prev_cursor_.x, edge_prev_cursor_.y, p.x, p.y,
+                            work, sx, sy, ww, wh, SP_BAND)) {
+            near_edge = true;
+        }
+        edge_prev_cursor_ = p;
+        edge_cursor_valid_ = true;
+        // 滑动期间只跟踪 rearm，不打断动画：
+        // 收回途中鼠标离开过触发带再回来，收完即可立刻弹出；一直停在带里则不自己弹回。
+        if (anim_busy) {
+            if (!shown_ && !near_edge) rearm_ = true;
+            return;
+        }
         if (!shown_) {
             if (!near_edge) rearm_ = true;
             else if (rearm_) { slide_in(); left_at_ = 0.0; }
@@ -1373,11 +1433,11 @@ private:
                     W = sw; H = sh; x = sx; y = sy;
                 }
             } else {
-                // 新机首次启动：默认尺寸对齐当前面板（REF_DPI 基准 1236x272，按当前 DPI 等比缩放），
+                // 新机首次启动：默认尺寸对齐本机当前面板（REF_DPI 基准 1308x283，按当前 DPI 等比缩放），
                 // 顶部居中常驻；等鼠标移进面板一次、再移出后才转入贴边隐藏。
                 auto mn0 = min_size();
-                W = std::max(mn0.first, std::min((int)std::lround(1236 * dpi_scale_), work.r - work.l));
-                H = std::max(mn0.second, std::min((int)std::lround(272 * dpi_scale_), work.b - work.t));
+                W = std::max(mn0.first, std::min((int)std::lround(1308 * dpi_scale_), work.r - work.l));
+                H = std::max(mn0.second, std::min((int)std::lround(283 * dpi_scale_), work.b - work.t));
                 x = work.l + (work.r - work.l - W) / 2;
                 y = work.t;
                 dock_along_ = x;
@@ -1407,7 +1467,8 @@ private:
         }
         ShowWindow(h, SW_SHOW);
         repaint_now();
-        SetTimer(h, TIMER_ID, 45, nullptr);
+        // 16ms 轮询：8px 触发带很窄，45ms 容易漏采快速划过边缘
+        SetTimer(h, TIMER_ID, 16, nullptr);
         alive_.store(true);
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

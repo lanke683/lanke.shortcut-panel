@@ -8,6 +8,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace sp {
@@ -15,9 +16,10 @@ namespace sp {
 const char* g_menu_stage = "init";
 
 struct MenuItem {
-    std::string kind = "item"; // "item" | "sep" | "popup"
+    std::string kind = "item"; // "item" | "sep" | "popup" | "more"
     std::string label;
     int id = 0;
+    int src = -1; // 视图项在 MenuWin::all_items 中的下标（滚动视图用）
     bool checked = false;
     bool enabled = true;
     bool back = false;
@@ -31,12 +33,23 @@ struct MenuItem {
 
 struct MenuWin {
     HWND hwnd = nullptr;
-    std::vector<MenuItem> items;
+    std::vector<MenuItem> items;     // 当前可见视图
+    std::vector<MenuItem> all_items; // 文件夹弹层的完整列表
     std::vector<Rect> rects;
     int w = 0, h = 0, x = 0, y = 0, gutter = 0, hot = -1;
     MenuWin* parent = nullptr;
     int open_item = -1;
     bool folder = false;
+    bool scrollable = false;
+    int loaded = 0;      // 已分批加载的条目数
+    int total = 0;       // all_items.size()
+    int view_begin = 0;  // 当前视图首行在 all_items 中的下标
+    int view_rows = 0;   // 一屏可显示的文件行数
+    int scroll = 0;      // 期望的滚动首行（sync 时夹取）
+    // 持久双缓冲：避免每次悬停/图标补载都新建整窗位图并整窗 BitBlt 造成闪烁
+    HDC mem_dc = nullptr;
+    HBITMAP mem_bm = nullptr;
+    int mem_w = 0, mem_h = 0;
 };
 
 class MenuEngine {
@@ -76,11 +89,18 @@ public:
         int th = sz.cy ? (int)sz.cy : (int)std::lround(17 * scale_);
         row_h_ = std::max((int)std::lround(28 * scale_), th + (int)std::lround(11 * scale_));
         row_h_icon_ = (int)std::lround(22 * scale_);
+        row_h_folder_ = std::max(row_h_icon_, (int)std::lround(26 * scale_));
         icon_size_ = (int)std::lround(16 * scale_);
         sep_h_ = std::max(3, (int)std::lround(9 * scale_));
         if (!br_bg_) br_bg_ = CreateSolidBrush(C_MENU_BG);
         if (!br_hot_) br_hot_ = CreateSolidBrush(C_MENU_HOT);
         if (!pen_sep_) pen_sep_ = CreatePen(PS_SOLID, 1, C_MENU_SEP);
+        // 宿主 Look.qml 中性色：track 白 6%，ink3 #8C8C96@60%，ink2 #B6B6BF，ink #F2F2F5
+        if (!br_sb_track_)  br_sb_track_  = CreateSolidBrush(sp_rgb(44, 44, 47));
+        if (!br_sb_rest_)   br_sb_rest_   = CreateSolidBrush(sp_rgb(96, 96, 104));
+        if (!br_sb_active_) br_sb_active_ = CreateSolidBrush(sp_rgb(102, 102, 109));
+        if (!br_sb_hover_)  br_sb_hover_  = CreateSolidBrush(sp_rgb(182, 182, 191));
+        if (!br_sb_press_)  br_sb_press_  = CreateSolidBrush(sp_rgb(242, 242, 245));
     }
 
     int measure_text(const std::wstring& text) const {
@@ -120,8 +140,8 @@ public:
             if (it.kind == "sep") continue;
             maxw = std::max(maxw, measure_text(utf8_to_wide(it.label)));
         }
-        // 防止超长文件名把弹层撑成全屏白块：限制最大宽度，文字用省略号截断
-        int cap_w = (int)std::lround(560 * scale_);
+        // 与 folder 弹层统一宽度上限：超长文件名用省略号截断，不会把子菜单撑到放不下而被挤到屏幕另一边
+        int cap_w = (int)std::lround(320 * scale_);
         maxw = std::min(maxw, cap_w - gutter - pad_r_ - arrow_);
         W = gutter + maxw + pad_r_ + (has_sub ? arrow_ : 0);
         W = std::max(W, (int)std::lround(108 * scale_));
@@ -137,6 +157,34 @@ public:
         H = y + vpad;
     }
 
+    // 级联弹层定位：保证子层与父层不重叠（重叠会让鼠标命中错层、旧子层被反复开关重建）。
+    // 优先父层右侧，放不下则左侧；两侧都放不下时把整条父链左移腾出右侧空间。
+    // prefer_left 用于保持子层原侧，避免 sync_folder_view 时左右来回跳。
+    void place_sub_window(MenuWin* parent, int sub_w, int& sub_x, bool prefer_left = false) {
+        if (!parent) return;
+        Rect mon, work;
+        if (!work_area_point(parent->x, parent->y, mon, work)) work_area(nullptr, mon, work);
+        int right = parent->x + parent->w - 1;
+        int left = parent->x - sub_w + 1;
+        if (prefer_left && left >= work.l + 2) { sub_x = left; return; }
+        if (right + sub_w <= work.r - 2) { sub_x = right; return; }
+        if (left >= work.l + 2) { sub_x = left; return; }
+        int need = right + sub_w - (work.r - 2);
+        int avail = parent->x - (work.l + 2);
+        int shift = std::min(need, avail);
+        if (shift > 0) {
+            for (auto& mm : menus_) {
+                mm->x -= shift;
+                if (IsWindow(mm->hwnd))
+                    SetWindowPos(mm->hwnd, nullptr, mm->x, mm->y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            sub_x = parent->x + parent->w - 1;
+        } else {
+            sub_x = std::max(work.l + 2, std::min(right, work.r - sub_w - 2));
+        }
+    }
+
     MenuWin* open_menu_window(std::vector<MenuItem> items, int x, int y,
                               MenuWin* parent = nullptr, int parent_item = -1) {
         g_menu_stage = "open_menu_window";
@@ -146,7 +194,9 @@ public:
         std::vector<Rect> rects;
         layout(items, W, H, rects, vpad, gutter);
         Rect mon, work;
-        if (!work_area_point(x, y, mon, work)) work_area(nullptr, mon, work);
+        // 级联层统一按父层所在显示器计算工作区，避免跨屏夹取后叠回父层上
+        if (!work_area_point(parent ? parent->x : x, parent ? parent->y : y, mon, work))
+            work_area(nullptr, mon, work);
         // 文件夹可能有 200 项，高度接近 9000px：夹到工作区高度，只保留可见行，
         // 避免出现巨型内存位图与全量 200 次图标加载。
         int max_h = std::max(120, work.b - work.t - 4);
@@ -167,7 +217,7 @@ public:
             x = std::max(work.l + 2, std::min(x, work.r - W - 2));
             y = std::max(work.t + 2, std::min(y, work.b - H - 2));
         } else {
-            if (x + W > work.r - 2) x = std::max(work.l + 2, parent->x - W);
+            place_sub_window(parent, W, x, x < parent->x);
             if (y + H > work.b - 2) y = std::max(work.t + 2, work.b - H - 2);
             y = std::max(work.t + 2, y);
         }
@@ -188,7 +238,8 @@ public:
         MenuWin* raw = m.get();
         menus_.push_back(std::move(m));
         ShowWindow(h, SW_SHOW);
-        UpdateWindow(h);
+        // 不在创建期同步 WM_PAINT：图标预取放到消息循环空闲时做，避免 Shell 扩展卡住窗口
+        InvalidateRect(h, nullptr, FALSE);
         SetCapture(h);
         SetForegroundWindow(h);
         SetFocus(h);
@@ -198,6 +249,173 @@ public:
                        " " + std::to_string(W) + "x" + std::to_string(H) +
                        " parent=" + std::to_string(parent ? 1 : 0) +
                        " t=" + std::to_string(Launcher::now_sec()));
+        return raw;
+    }
+
+    // ---------- folder popup: 22 rows + host-style scroll locator ----------
+    // 与宿主 ListScrollBar 一致：静止 3px 细胶囊，靠近/滚轮时变宽，悬停与拖动变色
+    int folder_cap_h() const {
+        int vpad = (int)std::lround(4 * scale_);
+        return vpad * 2 + 22 * row_h_folder_;
+    }
+    int sb_rest_w() const { return std::max(3, (int)std::lround(3 * scale_)); }
+    int sb_active_w() const { return std::max(8, (int)std::lround(9 * scale_)); }
+    int sb_margin() const { return std::max(2, (int)std::lround(2 * scale_)); }
+    int sb_reserve_w() const { return sb_active_w() + sb_margin(); }
+    int folder_view_rows(int x, int y) const {
+        Rect mon, work;
+        if (!work_area_point(x, y, mon, work)) work_area(nullptr, mon, work);
+        int max_h = std::min(work.b - work.t - 4, folder_cap_h());
+        int vpad = (int)std::lround(4 * scale_);
+        return std::max(1, (max_h - vpad * 2) / row_h_folder_);
+    }
+    bool has_scrollbar(const MenuWin* m) const {
+        return m && m->scrollable && m->total > m->view_rows;
+    }
+    Rect sb_track_rect(const MenuWin* m) const {
+        int vpad = (int)std::lround(4 * scale_);
+        int margin = sb_margin(), sw = sb_active_w();
+        return { m->w - sw - margin, vpad, m->w - margin, m->h - vpad };
+    }
+    Rect sb_bar_rect(const MenuWin* m, bool active) const {
+        Rect tr = sb_track_rect(m);
+        int w = active ? sb_active_w() : sb_rest_w();
+        int cx = (tr.l + tr.r) / 2;
+        return { cx - w / 2, tr.t, cx - w / 2 + w, tr.b };
+    }
+    bool sb_active(const MenuWin* m) const {
+        if (!has_scrollbar(m)) return false;
+        if (sb_drag_ == m || Launcher::now_sec() < sb_active_until_) return true;
+        POINT p; GetCursorPos(&p);
+        int zone = sb_reserve_w() + (int)std::lround(24 * scale_);
+        int pad = (int)std::lround(8 * scale_);
+        return p.x >= m->x + m->w - zone && p.x <= m->x + m->w + pad &&
+               p.y >= m->y - pad && p.y <= m->y + m->h + pad;
+    }
+    bool sb_hovered(const MenuWin* m, bool active) const {
+        if (!has_scrollbar(m)) return false;
+        POINT p; GetCursorPos(&p);
+        Rect th = sb_thumb_rect(m, active);
+        int tol = (int)std::lround(4 * scale_);
+        int lx = p.x - m->x, ly = p.y - m->y;
+        return th.l - tol <= lx && lx <= th.r + tol && th.t <= ly && ly <= th.b;
+    }
+    Rect sb_thumb_rect(const MenuWin* m, bool active) const {
+        Rect tr = sb_track_rect(m);
+        int th = std::max(1, tr.b - tr.t);
+        int rows = std::max(1, std::min(m->view_rows, m->total));
+        int min_extent = std::max(sb_active_w(), (int)std::lround(24 * scale_));
+        int thumb_h = std::max(min_extent,
+                               (int)(th * rows / (double)std::max(1, m->total)));
+        thumb_h = std::min(th, thumb_h);
+        int max_pos = std::max(0, th - thumb_h);
+        int max_top = std::max(0, m->total - rows);
+        int pos = max_top <= 0 ? 0 : (int)(max_pos * m->view_begin / (double)max_top);
+        pos = std::max(0, std::min(max_pos, pos));
+        Rect bar = sb_bar_rect(m, active);
+        return { bar.l, tr.t + pos, bar.r, tr.t + pos + thumb_h };
+    }
+    void sb_scroll_from_y(MenuWin* m, int screen_y) {
+        Rect tr = sb_track_rect(m);
+        Rect th = sb_thumb_rect(m, true);
+        int max_pos = std::max(0, (tr.b - tr.t) - (th.b - th.t));
+        int local_y = screen_y - m->y;
+        int pos = std::max(0, std::min(max_pos, local_y - sb_grab_off_ - tr.t));
+        int max_top = std::max(0, m->total - m->view_rows);
+        m->scroll = max_pos <= 0 ? 0
+            : (int)std::lround(max_top * pos / (double)max_pos);
+        sync_folder_view(m);
+    }
+
+    static std::vector<MenuItem> build_folder_view(const std::vector<MenuItem>& all,
+                                                   int loaded, int begin, int rows) {
+        std::vector<MenuItem> vis;
+        int n = std::min(loaded, (int)all.size());
+        begin = std::max(0, std::min(begin, std::max(0, n - rows)));
+        for (int i = begin; i < std::min(n, begin + rows); ++i) {
+            MenuItem it = all[i];
+            it.src = i;
+            vis.push_back(it);
+        }
+        return vis;
+    }
+
+    void sync_folder_view(MenuWin* m, int focus_src = -2) {
+        if (!m || !m->scrollable) return;
+        // 滚动会改变视图索引，先收起该菜单下面的级联子菜单避免错位
+        for (const auto& p : menus_)
+            if (p.get() == m && menus_.back().get() != m) { close_after(m); break; }
+        ensure_res();
+        int vpad = (int)std::lround(4 * scale_);
+        int rows = folder_view_rows(m->x, m->y);
+        m->view_rows = rows;
+        int n = std::min(m->loaded, m->total);
+        int begin = std::max(0, std::min(m->scroll, std::max(0, n - rows)));
+        int old_src = focus_src >= -1 ? focus_src
+            : ((m->hot >= 0 && m->hot < (int)m->items.size()) ? m->items[m->hot].src : -1);
+        std::vector<MenuItem> vis = build_folder_view(m->all_items, n, begin, rows);
+
+        Rect mon, work;
+        if (!work_area_point(m->parent ? m->parent->x : m->x,
+                             m->parent ? m->parent->y : m->y, mon, work))
+            work_area(nullptr, mon, work);
+        int W = std::min((int)std::lround(320 * scale_), std::max(120, work.r - work.l - 4));
+        int H = std::min(vpad * 2 + (int)vis.size() * row_h_folder_,
+                         std::min(work.b - work.t - 4, folder_cap_h()));
+        int nx = m->x, ny = m->y;
+        // 初始 layout 可能按较宽尺寸把窗口夹到边上；收窄后按父弹层重新对齐且不重叠
+        if (m->parent) {
+            bool prefer_left = m->x < m->parent->x;
+            place_sub_window(m->parent, W, nx, prefer_left);
+        } else if (nx + W > work.r - 2) nx = std::max(work.l + 2, work.r - W - 2);
+        if (ny + H > work.b - 2) ny = std::max(work.t + 2, work.b - H - 2);
+        if (nx != m->x || ny != m->y || W != m->w || H != m->h)
+            SetWindowPos(m->hwnd, nullptr, nx, ny, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
+        int r = std::max(4, (int)std::lround(8 * scale_));
+        HRGN hrgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, r, r);
+        if (hrgn) SetWindowRgn(m->hwnd, hrgn, TRUE);
+
+        bool sb = has_scrollbar(m);
+        int right = sb ? sb_track_rect(m).l - (int)std::lround(2 * scale_) : W;
+        std::vector<Rect> rects;
+        int y = vpad;
+        for (size_t i = 0; i < vis.size(); ++i) {
+            rects.push_back({ 0, y, right, y + row_h_folder_ });
+            y += row_h_folder_;
+        }
+        m->items = std::move(vis);
+        m->rects = std::move(rects);
+        m->w = W; m->h = H; m->x = nx; m->y = ny;
+        m->gutter = (int)std::lround(28 * scale_);
+        m->view_begin = begin;
+        m->scroll = begin;
+        m->hot = -1;
+        if (old_src >= begin && old_src < begin + (int)m->items.size()) {
+            int nh = old_src - begin;
+            if (m->items[nh].kind != "sep" && m->items[nh].enabled) m->hot = nh;
+        }
+        InvalidateRect(m->hwnd, nullptr, FALSE);
+    }
+
+    MenuWin* open_folder_window(std::vector<MenuItem> all, int x, int y,
+                                MenuWin* parent = nullptr, int parent_item = -1) {
+        g_menu_stage = "open_folder_window";
+        ensure_res();
+        register_class();
+        int rows = folder_view_rows(x, y);
+        int load = (int)all.size();
+        std::vector<MenuItem> vis = build_folder_view(all, load, 0, rows);
+        MenuWin* raw = open_menu_window(std::move(vis), x, y, parent, parent_item);
+        if (!raw) return nullptr;
+        raw->scrollable = true;
+        raw->folder = true;
+        raw->all_items = std::move(all);
+        raw->total = (int)raw->all_items.size();
+        raw->loaded = load;
+        raw->view_rows = rows;
+        raw->view_begin = 0;
+        raw->scroll = 0;
+        sync_folder_view(raw);
         return raw;
     }
 
@@ -227,7 +445,7 @@ public:
         std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return ci_less(a.first, b.first); });
         std::vector<std::pair<std::wstring, bool>> entries = dirs;
         entries.insert(entries.end(), files.begin(), files.end());
-        for (size_t i = 0; i < entries.size() && i < 200; ++i) {
+        for (size_t i = 0; i < entries.size() && i < 5000; ++i) {
             bool is_dir = entries[i].second;
             std::wstring full = join_path(path, entries[i].first);
             MenuItem it;
@@ -257,23 +475,118 @@ public:
         return rows;
     }
 
+    // 复用已有子层窗口原地换内容：鼠标在父层文件夹行之间移动时，
+    // 不再 DestroyWindow + CreateWindowEx（窗口从无到有是闪烁的直接来源）。
+    void update_sub(MenuWin* m, MenuWin* parent, int idx) {
+        if (!m || !parent || !IsWindow(m->hwnd) || idx < 0 || idx >= (int)parent->items.size()) return;
+        MenuItem& it = parent->items[idx];
+        if (it.kind != "popup") return;
+        if (!it.dir_path.empty() && !it.dir_loaded) {
+            MenuItem* src = &it;
+            if (parent->scrollable) {
+                int si = parent->view_begin + idx;
+                if (si >= 0 && si < (int)parent->all_items.size()) src = &parent->all_items[si];
+            }
+            src->children = dir_children(utf8_to_wide(src->dir_path));
+            src->dir_loaded = true;
+            it.children = src->children;
+            it.dir_loaded = true;
+        }
+        if (it.children.empty()) return;
+        close_after(m); // 只关掉该子层下的孙层，保留该子层窗口本身
+        m->parent = parent;
+        m->open_item = idx;
+        m->hot = -1;
+        m->scrollable = false;
+        m->folder = false;
+        m->all_items.clear();
+        m->total = m->loaded = 0;
+        m->view_begin = 0; m->scroll = 0;
+        int vpad = (int)std::lround(4 * scale_);
+        Rect rc = parent->rects[idx];
+        if (!it.dir_path.empty()) {
+            m->all_items = it.children;
+            m->total = m->loaded = (int)it.children.size();
+            m->folder = true;
+            m->scrollable = true;
+            // 复用窗口不重建，须把顶边对齐到当前悬停行，再由 sync_folder_view 夹取工作区
+            Rect mon, work;
+            if (!work_area_point(parent->x, parent->y, mon, work)) work_area(nullptr, mon, work);
+            m->y = std::max(work.t + 2, parent->y + rc.t - vpad);
+            m->view_rows = folder_view_rows(m->x, m->y);
+            m->items = build_folder_view(m->all_items, m->loaded, 0, m->view_rows);
+            m->rects.clear();
+            sync_folder_view(m);
+        } else {
+            int W = 0, H = 0, gutter = 0;
+            std::vector<Rect> rects;
+            layout(it.children, W, H, rects, vpad, gutter);
+            Rect mon, work;
+            if (!work_area_point(parent->x, parent->y, mon, work)) work_area(nullptr, mon, work);
+            int max_h = std::max(120, work.b - work.t - 4);
+            if (H > max_h) {
+                std::vector<MenuItem> vis = it.children;
+                int keep = 0, yy = vpad;
+                for (size_t i = 0; i < rects.size(); ++i) {
+                    int hh = rects[i].b - rects[i].t;
+                    if (yy + hh + vpad > max_h) break;
+                    yy += hh; ++keep;
+                }
+                vis.resize(keep);
+                rects.resize(keep);
+                m->items = std::move(vis);
+                H = yy + vpad;
+            } else m->items = it.children;
+            int nx = parent->x + parent->w - 1;
+            place_sub_window(parent, W, nx);
+            int ny = parent->y + rc.t - vpad;
+            if (ny + H > work.b - 2) ny = std::max(work.t + 2, work.b - H - 2);
+            ny = std::max(work.t + 2, ny);
+            SetWindowPos(m->hwnd, nullptr, nx, ny, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
+            int r = std::max(4, (int)std::lround(8 * scale_));
+            HRGN hrgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, r, r);
+            if (hrgn) SetWindowRgn(m->hwnd, hrgn, TRUE);
+            m->rects = std::move(rects);
+            m->w = W; m->h = H; m->x = nx; m->y = ny; m->gutter = gutter;
+            InvalidateRect(m->hwnd, nullptr, FALSE);
+        }
+        RpcHost::debug("[cpp-menu] reuse items=" + std::to_string((int)m->items.size()) +
+                       " " + std::to_string(m->x) + "," + std::to_string(m->y));
+    }
+
     MenuWin* open_sub(MenuWin* parent, int idx) {
         if (!parent || idx < 0 || idx >= (int)parent->items.size()) return nullptr;
+        // 同一父层已有子层时直接复用，避免悬停切换反复销毁重建窗口
+        for (auto& c : menus_)
+            if (c->parent == parent) { update_sub(c.get(), parent, idx); return c.get(); }
         MenuItem& it = parent->items[idx];
         if (it.kind != "popup") return nullptr;
         if (!it.dir_path.empty() && !it.dir_loaded) {
-            it.children = dir_children(utf8_to_wide(it.dir_path));
+            MenuItem* src = &it;
+            if (parent->scrollable) {
+                int si = parent->view_begin + idx;
+                if (si >= 0 && si < (int)parent->all_items.size()) src = &parent->all_items[si];
+            }
+            src->children = dir_children(utf8_to_wide(src->dir_path));
+            src->dir_loaded = true;
+            it.children = src->children;
             it.dir_loaded = true;
         }
         if (it.children.empty()) return nullptr;
         int vpad = (int)std::lround(4 * scale_);
         Rect rc = parent->rects[idx];
-        return open_menu_window(it.children, parent->x + parent->w - 1,
+        int sub_x = parent->x + parent->w - 1;
+        place_sub_window(parent, (int)std::lround(320 * scale_), sub_x);
+        if (!it.dir_path.empty())
+            return open_folder_window(it.children, sub_x,
+                                      parent->y + rc.t - vpad, parent, idx);
+        return open_menu_window(it.children, sub_x,
                                 parent->y + rc.t - vpad, parent, idx);
     }
 
     // ---------- close / state ----------
     void close_after(MenuWin* keep) {
+        cancel_hover_timer();
         auto it = std::find_if(menus_.begin(), menus_.end(),
                                [keep](const std::unique_ptr<MenuWin>& m) { return m.get() == keep; });
         if (it == menus_.end()) return;
@@ -290,11 +603,21 @@ public:
     void close_all() {
         RpcHost::debug("[cpp-menu] close_all menus=" + std::to_string((int)menus_.size()) +
                        " t=" + std::to_string(Launcher::now_sec()));
+        cancel_hover_timer();
         ReleaseCapture();
+        sb_drag_ = nullptr;
         for (auto& m : menus_) {
             HWND h = m->hwnd;
             KillTimer(h, 9);
-            if (IsWindow(h)) DestroyWindow(h);
+            KillTimer(h, 10);
+            if (IsWindow(h)) {
+                ShowWindow(h, SW_HIDE);
+                DestroyWindow(h);
+                if (IsWindow(h)) PostMessageW(h, WM_CLOSE, 0, 0);
+            }
+            if (m->mem_bm) DeleteObject(m->mem_bm);
+            if (m->mem_dc) DeleteDC(m->mem_dc);
+            m->mem_bm = nullptr; m->mem_dc = nullptr; m->mem_w = m->mem_h = 0;
         }
         menus_.clear();
         // 不在关闭弹层时销毁 popup 图标：重绘与关闭可能并发，
@@ -308,6 +631,8 @@ public:
             RpcHost::debug("[cpp-menu] finish cmd=" + std::to_string(cmd) +
                            " t=" + std::to_string(Launcher::now_sec()));
         }
+        // 任何关闭路径都当场销毁全部弹层，不依赖模态循环下一轮，避免残留白块/旧弹层
+        close_all();
     }
 
     static double dbl_secs() {
@@ -362,12 +687,63 @@ public:
         if (!menu_at(sx, sy)) finish(0);
     }
 
+    // 只失效指定行，避免鼠标移动时整窗重绘引起闪烁
+    void invalidate_row(MenuWin* m, int idx) {
+        if (!m || !IsWindow(m->hwnd) || idx < 0 || idx >= (int)m->rects.size()) return;
+        Rect rc = m->rects[idx];
+        RECT r = { rc.l, rc.t, rc.r, rc.b };
+        InvalidateRect(m->hwnd, &r, FALSE);
+    }
+
+    // 只失效滚动条定位器所在窄条，避免 150ms 定时收回时整窗闪一下
+    void invalidate_scrollbar(MenuWin* m) {
+        if (!m || !IsWindow(m->hwnd) || !has_scrollbar(m)) return;
+        Rect tr = sb_track_rect(m);
+        int pad = std::max(2, (int)std::lround(2 * scale_));
+        RECT r = { tr.l - pad, tr.t - pad, tr.r + pad, tr.b + pad };
+        InvalidateRect(m->hwnd, &r, FALSE);
+    }
+
+    // 悬停切换子层延时 90ms：鼠标掠过文件夹行时不立刻销毁重建子层，停稳后再切
+    void cancel_hover_timer() {
+        HWND h = hover_timer_hwnd_;
+        hover_timer_hwnd_ = nullptr; hover_timer_idx_ = -1;
+        if (h && IsWindow(h)) KillTimer(h, 11);
+    }
+    void schedule_hover_switch(HWND h, int idx) {
+        if (hover_timer_hwnd_ == h && hover_timer_idx_ == idx) return;
+        cancel_hover_timer();
+        hover_timer_hwnd_ = h; hover_timer_idx_ = idx;
+        if (h && IsWindow(h)) SetTimer(h, 11, 90, nullptr);
+    }
+    void apply_hover_switch(HWND h) {
+        cancel_hover_timer();
+        MenuWin* target = find_menu(h);
+        if (!target) return;
+        int sx, sy; cursor(sx, sy);
+        if (menu_at(sx, sy) != target) return;
+        int idx = item_at(target, sx, sy);
+        const MenuItem* it = (idx >= 0 && idx < (int)target->items.size()) ? &target->items[idx] : nullptr;
+        if (it && (it->kind == "sep" || !it->enabled)) idx = -1;
+        MenuWin* existing_child = nullptr;
+        if (it && idx >= 0 && it->kind == "popup")
+            for (auto& c : menus_)
+                if (c->parent == target && c->open_item == idx) { existing_child = c.get(); break; }
+        if (existing_child) return;
+        if (it && idx >= 0 && it->kind == "popup" && it->enabled)
+            open_sub(target, idx); // 有子层时复用同一 HWND 换内容，无子层才新建
+        else if (target != menus_.back().get()) close_after(target);
+    }
+
     void hover() {
         g_menu_stage = "hover";
         int sx, sy; cursor(sx, sy);
         MenuWin* target = menu_at(sx, sy);
         if (!target) {
-            for (auto& m : menus_) if (m->hot != -1) { m->hot = -1; InvalidateRect(m->hwnd, nullptr, TRUE); }
+            cancel_hover_timer();
+            for (auto& m : menus_) if (m->hot != -1) {
+                int old = m->hot; m->hot = -1; invalidate_row(m.get(), old);
+            }
             return;
         }
         int idx = item_at(target, sx, sy);
@@ -378,7 +754,6 @@ public:
             for (auto& c : menus_)
                 if (c->parent == target && c->open_item == idx) { keep_child = c.get(); break; }
         }
-        if (!keep_child && !menus_.empty() && target != menus_.back().get()) close_after(target);
         // Highlight current item + parent path
         std::vector<std::pair<MenuWin*, int>> path;
         for (MenuWin* cur = target->parent; cur; cur = cur->parent) {
@@ -390,10 +765,18 @@ public:
             int want = -1;
             if (m.get() == target) want = idx;
             else for (const auto& pv : path) if (pv.first == m.get()) { want = pv.second; break; }
-            if (m->hot != want) { m->hot = want; InvalidateRect(m->hwnd, nullptr, TRUE); }
+            if (m->hot != want) {
+                int old = m->hot;
+                m->hot = want;
+                invalidate_row(m.get(), old);
+                invalidate_row(m.get(), want);
+            }
         }
-        if (!keep_child && it && idx >= 0 && it->kind == "popup" && it->enabled)
-            open_sub(target, idx);
+        if (keep_child) cancel_hover_timer();
+        else if (it && idx >= 0 && it->kind == "popup" && it->enabled)
+            schedule_hover_switch(target->hwnd, idx);
+        else if (!menus_.empty() && target != menus_.back().get())
+            schedule_hover_switch(target->hwnd, -1);
     }
 
     void click() {
@@ -432,10 +815,24 @@ public:
                 i = (i + step + n) % n;
                 if (items[i].kind != "sep" && items[i].enabled) break;
             }
+            int target_src = items[i].src;
             close_after(leaf);
-            for (auto& m : menus_) {
-                int want = m.get() == leaf ? i : -1;
-                if (m->hot != want) { m->hot = want; InvalidateRect(m->hwnd, nullptr, TRUE); }
+            if (leaf->scrollable) {
+                if (i < leaf->view_begin) leaf->scroll = i;
+                else if (i >= leaf->view_begin + leaf->view_rows) leaf->scroll = i - leaf->view_rows + 1;
+                sb_active_until_ = Launcher::now_sec() + 1.0;
+                SetTimer(leaf->hwnd, 10, 150, nullptr);
+                sync_folder_view(leaf, target_src);
+            } else {
+                for (auto& m : menus_) {
+                    int want = m.get() == leaf ? i : -1;
+                    if (m->hot != want) {
+                        int old = m->hot;
+                        m->hot = want;
+                        invalidate_row(m.get(), old);
+                        invalidate_row(m.get(), want);
+                    }
+                }
             }
             return;
         }
@@ -468,25 +865,43 @@ public:
         g_menu_stage = "paint_menu";
         HWND hwnd = m->hwnd;
         int W = m->w, H = m->h;
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
-        HDC mem = CreateCompatibleDC(hdc);
-        HBITMAP bm = CreateCompatibleBitmap(hdc, W, H);
-        if (!mem || !bm) {
-            if (bm) DeleteObject(bm);
-            if (mem) DeleteDC(mem);
-            EndPaint(hwnd, &ps);
-            return;
+        // RAII 保证任何异常路径都 EndPaint，避免更新区不失效导致持续重绘/白屏
+        struct PaintGuard {
+            HWND h; PAINTSTRUCT ps;
+            explicit PaintGuard(HWND hwnd_) : h(hwnd_) { BeginPaint(h, &ps); }
+            ~PaintGuard() { if (IsWindow(h)) EndPaint(h, &ps); }
+        } pg(hwnd);
+        HDC hdc = pg.ps.hdc;
+        // 持久双缓冲：尺寸变化时重建，其余时间复用同一张位图
+        if (m->mem_w != W || m->mem_h != H || !m->mem_dc || !m->mem_bm) {
+            if (m->mem_bm) DeleteObject(m->mem_bm);
+            if (m->mem_dc) DeleteDC(m->mem_dc);
+            m->mem_dc = CreateCompatibleDC(hdc);
+            m->mem_bm = m->mem_dc ? CreateCompatibleBitmap(hdc, W, H) : nullptr;
+            m->mem_w = W; m->mem_h = H;
+            if (!m->mem_dc || !m->mem_bm) {
+                if (m->mem_bm) DeleteObject(m->mem_bm);
+                if (m->mem_dc) DeleteDC(m->mem_dc);
+                m->mem_bm = nullptr; m->mem_dc = nullptr;
+                return;
+            }
+            SelectObject(m->mem_dc, m->mem_bm);
+            RECT all = { 0, 0, W, H };
+            FillRect(m->mem_dc, &all, br_bg_);
         }
-        HGDIOBJ old = SelectObject(mem, bm);
-        RECT full = { 0, 0, W, H };
-        FillRect(mem, &full, br_bg_);
+        HDC mem = m->mem_dc;
+        RECT clip = pg.ps.rcPaint;
+        clip.left = std::max<LONG>(0, clip.left); clip.top = std::max<LONG>(0, clip.top);
+        clip.right = std::min<LONG>(W, clip.right); clip.bottom = std::min<LONG>(H, clip.bottom);
+        if (clip.right <= clip.left || clip.bottom <= clip.top) return;
+        FillRect(mem, &clip, br_bg_);
         SetBkMode(mem, TRANSPARENT);
+        int old_stretch = begin_halftone(mem);   // 弹层图标缩放抗锯齿
         HGDIOBJ oldf = SelectObject(mem, font_);
         for (int i = 0; i < (int)m->items.size() && i < (int)m->rects.size(); ++i) {
             const MenuItem& it = m->items[i];
             Rect rc = m->rects[i];
-            if (rc.b < ps.rcPaint.top || rc.t > ps.rcPaint.bottom) continue;
+            if (rc.b < clip.top || rc.t > clip.bottom) continue;
             if (it.kind == "sep") {
                 HGDIOBJ op = SelectObject(mem, pen_sep_);
                 int y = (rc.t + rc.b) / 2;
@@ -531,7 +946,7 @@ public:
                     std::wstring ip = utf8_to_wide(ii.find("iconPath") ? ii["iconPath"].as_string() : "");
                     if (!ip.empty() && L_.icons_) {
                         g_menu_stage = "paint_icon:store";
-                        HICON h = L_.icons_->icon(ip, true);
+                        HICON h = L_.icons_->cached(ip, true);
                         if (h) {
                             g_menu_stage = "paint_icon:DrawIconEx";
                             DrawIconEx(mem, ix, iy, h, isz, isz, 0, nullptr, DI_NORMAL); drawn = true;
@@ -555,7 +970,8 @@ public:
             }
             SetTextColor(mem, disabled ? C_MENU_DISABLED : C_MENU_TEXT);
             int right = rc.r - (it.kind == "popup" ? arrow_ : (int)std::lround(6 * scale_));
-            RECT tr = { rc.l + m->gutter, rc.t, std::max(rc.l + m->gutter + 10, right), rc.b };
+            int left = rc.l + m->gutter;
+            RECT tr = { left, rc.t, std::max(left + 10, right), rc.b };
             DrawTextW(mem, utf8_to_wide(it.label).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             if (it.checked) {
                 HPEN pen = CreatePen(PS_SOLID, std::max(1, (int)std::lround(2 * scale_)), C_MENU_ACCENT);
@@ -579,12 +995,29 @@ public:
                 DeleteObject(pen);
             }
         }
+        if (has_scrollbar(m)) {
+            bool act = sb_active(m), hov = sb_hovered(m, act), press = sb_drag_ == m;
+            HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
+            if (act || press) {
+                Rect tr = sb_track_rect(m);
+                HGDIOBJ ob = SelectObject(mem, br_sb_track_);
+                RoundRect(mem, tr.l, tr.t, tr.r, tr.b, sb_active_w(), sb_active_w());
+                SelectObject(mem, ob);
+            }
+            Rect th = sb_thumb_rect(m, act);
+            HBRUSH tb = press ? br_sb_press_ : hov ? br_sb_hover_
+                       : act ? br_sb_active_ : br_sb_rest_;
+            HGDIOBJ ob = SelectObject(mem, tb);
+            int pill = std::max(2, th.r - th.l);
+            RoundRect(mem, th.l, th.t, th.r, th.b, pill, pill);
+            SelectObject(mem, ob);
+            SelectObject(mem, op);
+        }
         SelectObject(mem, oldf);
-        BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bm);
-        DeleteDC(mem);
-        EndPaint(hwnd, &ps);
+        end_halftone(mem, old_stretch);
+        BitBlt(hdc, clip.left, clip.top,
+               clip.right - clip.left, clip.bottom - clip.top,
+               mem, clip.left, clip.top, SRCCOPY);
     }
 
     MenuWin* find_menu(HWND h) const {
@@ -602,11 +1035,49 @@ public:
         case WM_PAINT: self->paint_menu(m); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW)); return 1;
-        case WM_MOUSEMOVE: self->hover(); return 0;
+        case WM_MOUSEMOVE:
+            if (self->sb_drag_) {
+                if (!self->find_menu(self->sb_drag_->hwnd)) { self->sb_drag_ = nullptr; return 0; }
+                int sx, sy; self->cursor(sx, sy);
+                self->sb_scroll_from_y(self->sb_drag_, sy);
+                return 0;
+            }
+            if (m->scrollable) {
+                bool was = self->sb_active(m);
+                self->hover();
+                // hover 可能级联关闭窗口，必须重新查找，禁止再访问旧 m
+                MenuWin* cur = self->find_menu(hwnd);
+                if (cur && was != self->sb_active(cur)) self->invalidate_scrollbar(cur);
+            } else self->hover();
+            return 0;
         case WM_LBUTTONDOWN: {
-            self->hover();
             int sx, sy; self->cursor(sx, sy);
             MenuWin* t = self->menu_at(sx, sy);
+            if (t && self->has_scrollbar(t)) {
+                Rect tr = self->sb_track_rect(t);
+                Rect th = self->sb_thumb_rect(t, true);
+                int lx = sx - t->x, ly = sy - t->y;
+                int tol = (int)std::lround(4 * self->scale_);
+                if (tr.l - tol <= lx && lx < tr.r + tol && tr.t <= ly && ly < tr.b) {
+                    self->freeze_ui();
+                    self->sb_active_until_ = Launcher::now_sec() + 1.0;
+                    if (th.l - tol <= lx && lx < th.r + tol && th.t <= ly && ly < th.b) {
+                        self->sb_drag_ = t;
+                        self->sb_grab_off_ = ly - th.t;
+                        SetCapture(hwnd);
+                    } else {
+                        int step = std::max(1, t->view_rows - 1);
+                        t->scroll = std::max(0, std::min(t->total - t->view_rows,
+                            t->scroll + (ly < th.t ? -step : step)));
+                        self->sync_folder_view(t);
+                        self->hover();
+                    }
+                    self->invalidate_scrollbar(t);
+                    return 0;
+                }
+            }
+            self->hover();
+            t = self->menu_at(sx, sy);
             if (t) {
                 int i = item_at(t, sx, sy);
                 if (i >= 0 && i < (int)t->items.size() && t->items[i].back) {
@@ -651,13 +1122,42 @@ public:
             self->finish(0);
             return 0;
         }
-        case WM_LBUTTONUP: self->click(); return 0;
+        case WM_LBUTTONUP:
+            if (self->sb_drag_) {
+                ReleaseCapture();
+                self->sb_drag_ = nullptr;
+                return 0;
+            }
+            self->click();
+            return 0;
+        case WM_MOUSEWHEEL: {
+            if (!m->scrollable) return 0;
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (delta == 0) return 0;
+            int units = std::max(1, std::abs(delta) / WHEEL_DELTA);
+            int step = std::max(1, (int)std::lround(3 * self->scale_)) * units;
+            int dir = delta > 0 ? -1 : 1;
+            int max_scroll = std::max(0, m->total - m->view_rows);
+            m->scroll = std::max(0, std::min(max_scroll, m->scroll + dir * step));
+            self->sb_active_until_ = Launcher::now_sec() + 1.0;
+            SetTimer(hwnd, 10, 150, nullptr);
+            self->sync_folder_view(m);
+            self->hover();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_RBUTTONDOWN: self->finish(0); return 0;
         case WM_KEYDOWN: self->key((int)wp); return 0;
         case WM_TIMER:
             if (wp == 9 && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) self->finish(0);
+            else if (wp == 10) {
+                if (Launcher::now_sec() >= self->sb_active_until_) KillTimer(hwnd, 10);
+                MenuWin* cur = self->find_menu(hwnd);
+                if (cur) self->invalidate_scrollbar(cur);
+            }
+            else if (wp == 11) self->apply_hover_switch(hwnd);
             return 0;
-        case WM_DESTROY: KillTimer(hwnd, 9); return 0;
+        case WM_DESTROY: KillTimer(hwnd, 9); KillTimer(hwnd, 10); KillTimer(hwnd, 11); return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
         } catch (const std::exception& e) {
@@ -672,6 +1172,37 @@ public:
         }
     }
 
+    // 消息循环空闲时逐帧补图标：绘制路径不再同步调 Shell，最多同时卡住图标补齐，
+    // 不会让弹层白屏或失去响应；加载失败的路径记一次，避免反复触发坏 Shell 扩展。
+    void prefetch_icons() {
+        if (menus_.empty() || prefetch_failed_.size() > 512) return;
+        int budget = 2;
+        // Shell 图标加载可能重入消息循环并关闭弹层，先快照 HWND，每步后重新校验
+        std::vector<HWND> hwnds;
+        for (const auto& up : menus_) hwnds.push_back(up->hwnd);
+        for (HWND h : hwnds) {
+            MenuWin* m = find_menu(h);
+            if (!m || !IsWindow(h)) continue;
+            for (size_t i = 0; i < m->items.size() && budget > 0; ++i) {
+                const Json& ii = m->items[i].icon_item;
+                if (!ii.is_object()) continue;
+                std::wstring ip = utf8_to_wide(ii.find("iconPath") ? ii["iconPath"].as_string() : "");
+                if (ip.empty() || L_.icons_->cached(ip, true) || prefetch_failed_.count(ip)) continue;
+                g_menu_stage = "prefetch_icon";
+                HICON icon = L_.icons_->icon(ip, true);
+                if (!icon) prefetch_failed_.insert(ip);
+                MenuWin* cur = find_menu(h);
+                if (cur && IsWindow(h)) {
+                    if (i < (int)cur->rects.size()) invalidate_row(cur, (int)i);
+                    else InvalidateRect(h, nullptr, FALSE);
+                }
+                --budget;
+                if (!find_menu(h)) break;
+            }
+            if (budget <= 0 || !find_menu(h)) break;
+        }
+    }
+
     void run_modal(bool poll_out) {
         MSG msg;
         while (!done_) {
@@ -680,7 +1211,7 @@ public:
                 if (msg.message == WM_QUIT) break;
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-            } else Sleep(4);
+            } else { prefetch_icons(); Sleep(4); }
         }
     }
 
@@ -717,14 +1248,18 @@ public:
         guard_[1] = tl.x; guard_[2] = tl.y; guard_[3] = br.x; guard_[4] = br.y;
         busy_ = true; done_ = false; result_ = 0; pick_ = Json::null();
         menus_.clear();
-        MenuWin* fm = open_menu_window(rows, p.x, p.y);
-        if (fm) fm->folder = true;
+        MenuWin* fm = open_folder_window(std::move(rows), p.x, p.y);
         if (!menus_.empty()) run_modal(false);
         close_all();
         busy_ = false;
         if (pick_.is_object()) {
-            if (L_.cbs_.launch) L_.cbs_.launch(pick_);
+            guard_[0] = 0.0;
+            back_down_ = false;
             if (L_.mode_ == "docked") L_.request_hide(false);
+            L_.pending_hide_ = false;
+            L_.keep_until_ = Launcher::now_sec() + 1.5;
+            freeze_ui();
+            if (L_.cbs_.launch) L_.cbs_.launch(pick_);
         }
         return true;
     }
@@ -789,8 +1324,13 @@ public:
         close_all();
         busy_ = false;
         if (pick_.is_object()) {
-            if (L_.cbs_.launch) L_.cbs_.launch(pick_);
+            guard_[0] = 0.0;
+            back_down_ = false;
             if (L_.mode_ == "docked") L_.request_hide(false);
+            L_.pending_hide_ = false;
+            L_.keep_until_ = Launcher::now_sec() + 1.5;
+            freeze_ui();
+            if (L_.cbs_.launch) L_.cbs_.launch(pick_);
         } else {
             L_.pending_hide_ = false;
             L_.keep_until_ = Launcher::now_sec() + 1.5;
@@ -988,11 +1528,19 @@ private:
     Json pick_ = Json::null();
     double guard_[5] = { 0, 0, 0, 0, 0 };
     std::vector<std::unique_ptr<MenuWin>> menus_;
+    std::unordered_set<std::wstring> prefetch_failed_;
     HFONT font_ = nullptr, glyph_font_ = nullptr, emoji_font_ = nullptr;
     HBRUSH br_bg_ = nullptr, br_hot_ = nullptr;
+    HBRUSH br_sb_track_ = nullptr, br_sb_rest_ = nullptr, br_sb_active_ = nullptr;
+    HBRUSH br_sb_hover_ = nullptr, br_sb_press_ = nullptr;
     HPEN pen_sep_ = nullptr;
+    MenuWin* sb_drag_ = nullptr;
+    HWND hover_timer_hwnd_ = nullptr;
+    int hover_timer_idx_ = -1;
+    int sb_grab_off_ = 0;
+    double sb_active_until_ = 0;
     double scale_ = 1.0;
-    int gutter_ = 28, pad_r_ = 15, arrow_ = 20, row_h_ = 30, row_h_icon_ = 22, icon_size_ = 16, sep_h_ = 9;
+    int gutter_ = 28, pad_r_ = 15, arrow_ = 20, row_h_ = 30, row_h_icon_ = 22, row_h_folder_ = 26, icon_size_ = 16, sep_h_ = 9;
     static MenuEngine* g_menu_engine_;
 };
 
